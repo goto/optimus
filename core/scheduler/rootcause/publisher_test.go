@@ -1191,3 +1191,59 @@ func TestPublisher_CauseChain(t *testing.T) {
 		assert.NotEmpty(t, detectionsByReason(detections, scheduler.TierThirdPartyDelay))
 	})
 }
+
+func TestPublisher_EarlyBreachEvidence(t *testing.T) {
+	tnnt := mustTenant("p_a", "ns")
+	scheduledAt := testBaseTime
+	taskStart := scheduledAt
+	// the target has run 60m against a 10m baseline: a 50m runtime delay, over the 30m threshold
+	target := makeLineage("job_target", tnnt, makeRun("job_target", scheduledAt, &taskStart, nil, "running"))
+	historical := map[scheduler.JobName]time.Duration{"job_target": 10 * time.Minute}
+	referenceTime := scheduledAt.Add(time.Hour)
+	projectedEnd := referenceTime.Add(100 * time.Minute)
+
+	finding := func(early *scheduler.EarlyBreachProjection) *rootcause.BreachFinding {
+		return &rootcause.BreachFinding{
+			Origins: []*scheduler.JobState{{
+				JobName:  target.JobName,
+				Tenant:   tnnt,
+				JobRun:   *target.TargetRun(),
+				Status:   scheduler.SLABreachCauseRunningLate,
+				Evidence: scheduler.RootCauseEvidence{EarlyBreach: early},
+			}},
+		}
+	}
+	evaluate := func(f *rootcause.BreachFinding) []scheduler.RootCauseDetection {
+		return detectionsByReason(testPublisher().Evaluate(rootcause.TargetEvaluation{
+			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime, Finding: f,
+		}), scheduler.TierRuntimeDelay)
+	}
+
+	t.Run("records the projection on an early-flagged breach source", func(t *testing.T) {
+		detections := evaluate(finding(&scheduler.EarlyBreachProjection{
+			OverrunMultiplier: 2,
+			Overrun:           50 * time.Minute,
+			ProjectedEnd:      projectedEnd,
+		}))
+
+		if assert.NotEmpty(t, detections) {
+			sources := detections[0].Reason.Evidence.BreachSources
+			if assert.Len(t, sources, 1) && assert.NotNil(t, sources[0].EarlyBreach) {
+				assert.Equal(t, 2.0, sources[0].EarlyBreach.OverrunMultiplier)
+				assert.Equal(t, 50*60, sources[0].EarlyBreach.OverrunSeconds)
+				assert.Equal(t, projectedEnd.UTC(), sources[0].EarlyBreach.ProjectedEnd)
+			}
+		}
+	})
+
+	t.Run("omits the projection for a source flagged past its inferred SLA", func(t *testing.T) {
+		detections := evaluate(finding(nil))
+
+		if assert.NotEmpty(t, detections) {
+			sources := detections[0].Reason.Evidence.BreachSources
+			if assert.Len(t, sources, 1) {
+				assert.Nil(t, sources[0].EarlyBreach)
+			}
+		}
+	})
+}

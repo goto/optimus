@@ -117,7 +117,7 @@ func (i *Identifier) Identify(
 	map[scheduler.JobName][]*scheduler.JobState,
 ) {
 	// find every breaching job and its breach origins via the shared inferred-SLA analysis
-	finding := i.FindInferredBreaches(ctx, jobTarget, jobDurations, startOffsets, targetedSLA, skipJobNames, damperFactor, referenceTime)
+	finding := i.FindInferredBreaches(ctx, jobTarget, jobDurations, startOffsets, targetedSLA, skipJobNames, damperFactor, referenceTime, EarlyBreachConfig{})
 	if len(finding.Origins) == 0 {
 		return make(map[scheduler.JobName]*scheduler.JobState), make(map[scheduler.JobName][]*scheduler.JobState)
 	}
@@ -534,6 +534,9 @@ func (i *Identifier) CalculateInferredSLAs(jobTarget *scheduler.JobLineageSummar
 //	T(now) >= S(u|j) and the job u has not completed yet
 //	T(now) >= S(u|j) - D(u) and the job u has not started yet
 //
+// When the early config is enabled, a running job is also flagged before its inferred SLA
+// passes if its projected end lands past that SLA (see EarlyBreachConfig).
+//
 // It returns the breach states keyed by job name plus the lineage nodes visited; breach
 // causes are derived from them by breachOrigins.
 func (i *Identifier) findBreachStates(
@@ -543,6 +546,7 @@ func (i *Identifier) findBreachStates(
 	bottleneck BottleneckPath,
 	skipJobNames map[scheduler.JobName]bool,
 	referenceTime time.Time,
+	early EarlyBreachConfig,
 ) (
 	map[scheduler.JobName]*scheduler.JobState,
 	map[scheduler.JobName]*scheduler.JobLineageSummary,
@@ -613,6 +617,18 @@ func (i *Identifier) findBreachStates(
 						Tenant:        job.Tenant,
 						RelativeLevel: bottleneck.Level[job.JobName],
 						Status:        scheduler.SLABreachCauseRunningLate,
+					}
+				} else if projection := early.project(jobRun, estimatedDuration, referenceTime); projection != nil && projection.ProjectedEnd.After(inferredSLA) {
+					// condition 1b: the job is still inside its inferred SLA, but its overrun
+					// projects an end past it, so responders get warned while there is time
+					runState = &scheduler.JobState{
+						JobSLAState:   *jobSLAStates[job.JobName],
+						JobName:       job.JobName,
+						JobRun:        *jobRun,
+						Tenant:        job.Tenant,
+						RelativeLevel: bottleneck.Level[job.JobName],
+						Status:        scheduler.SLABreachCauseRunningLate,
+						Evidence:      scheduler.RootCauseEvidence{EarlyBreach: projection},
 					}
 				}
 				// condition 2: T(now)>= S(u|j) - D(u) and the job u has not started yet

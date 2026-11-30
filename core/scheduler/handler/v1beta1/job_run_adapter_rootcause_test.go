@@ -1,6 +1,7 @@
 package v1beta1 //nolint:testpackage
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -79,6 +80,40 @@ func TestFromRootCauseRequest(t *testing.T) {
 
 		assert.NoError(t, err)
 		assert.Equal(t, scheduler.DamperFactorMethodConstant, reqConfig.DamperFactor.Method)
+	})
+
+	t.Run("adapts the early breach overrun multiplier", func(t *testing.T) {
+		req := &pb.IdentifySLABreachRootCauseRequest{
+			ProjectNames:                 []string{"p_root"},
+			EarlyBreachOverrunMultiplier: 2.5,
+		}
+
+		reqConfig, err := fromRootCauseRequest(req)
+
+		assert.NoError(t, err)
+		assert.Equal(t, 2.5, reqConfig.EarlyBreachOverrunMultiplier)
+	})
+
+	t.Run("leaves the early breach rule off when the multiplier is unset", func(t *testing.T) {
+		req := &pb.IdentifySLABreachRootCauseRequest{ProjectNames: []string{"p_root"}}
+
+		reqConfig, err := fromRootCauseRequest(req)
+
+		assert.NoError(t, err)
+		assert.Zero(t, reqConfig.EarlyBreachOverrunMultiplier)
+	})
+
+	t.Run("rejects a negative or non-finite early breach overrun multiplier", func(t *testing.T) {
+		for _, multiplier := range []float32{-1, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+			req := &pb.IdentifySLABreachRootCauseRequest{
+				ProjectNames:                 []string{"p_root"},
+				EarlyBreachOverrunMultiplier: multiplier,
+			}
+
+			_, err := fromRootCauseRequest(req)
+
+			assert.Error(t, err, "multiplier %v", multiplier)
+		}
 	})
 }
 

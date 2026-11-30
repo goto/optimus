@@ -27,6 +27,9 @@ type RootCauseRequestConfig struct {
 	// DamperFactor overrides the configured damper coefficient for this run when set;
 	// an unset Alpha falls back to the potential-SLA config.
 	DamperFactor scheduler.DamperFactor
+	// EarlyBreachOverrunMultiplier is k of the projected-end rule: a running job is flagged
+	// before its inferred SLA when now + k * overrun passes it. 0 disables the rule.
+	EarlyBreachOverrunMultiplier float64
 }
 
 // JobRootCauseService is the Publisher of the Publisher-Subscriber SLA alerting model: it
@@ -53,6 +56,9 @@ type JobRootCauseService struct {
 	teamCache                map[tenant.ProjectName]string
 	lineageBatchSize         int
 	incidentResolutionWindow time.Duration
+	// runtimeDelayThreshold is the overrun a running job must exceed before the
+	// projected-end rule can flag it early; it matches the RUNTIME_DELAY threshold.
+	runtimeDelayThreshold time.Duration
 }
 
 // RootCauseBreachNotifier relays one root-cause breach alert; implemented by the
@@ -87,6 +93,10 @@ func NewJobRootCauseService(l log.Logger, alertConfig config.RootCauseAlertConfi
 	if resolutionWindow <= 0 {
 		resolutionWindow = defaultIncidentResolutionWindow
 	}
+	runtimeDelayThreshold := time.Duration(alertConfig.RuntimeDelayThresholdMinutes) * time.Minute
+	if runtimeDelayThreshold <= 0 {
+		runtimeDelayThreshold = rootcause.DefaultRuntimeDelayThreshold
+	}
 	return &JobRootCauseService{
 		l:                        l,
 		config:                   alertConfig,
@@ -102,6 +112,7 @@ func NewJobRootCauseService(l log.Logger, alertConfig config.RootCauseAlertConfi
 		teamCache:                map[tenant.ProjectName]string{},
 		lineageBatchSize:         batchSize,
 		incidentResolutionWindow: resolutionWindow,
+		runtimeDelayThreshold:    runtimeDelayThreshold,
 		publisher: rootcause.NewPublisher(rootcause.PublisherConfig{
 			RuntimeDelayThreshold:       time.Duration(alertConfig.RuntimeDelayThresholdMinutes) * time.Minute,
 			SchedulerDelayPerDepth:      time.Duration(alertConfig.SchedulerDelayMinutesPerDepth * float64(time.Minute)),
@@ -242,6 +253,10 @@ func (s *JobRootCauseService) evaluateBatch(ctx context.Context, jobSchedules ma
 	changeGetter := newMemoizedScheduleGetter(s.scheduledChangeGetter)
 	finder := rootcause.NewIdentifier(s.l, changeGetter, nil, nil, rootcause.IdentifierConfig{})
 	damperFactor := s.damperFactor(reqConfig)
+	early := rootcause.EarlyBreachConfig{
+		OverrunMultiplier: reqConfig.EarlyBreachOverrunMultiplier,
+		MinOverrun:        s.runtimeDelayThreshold,
+	}
 
 	var detections []scheduler.RootCauseDetection
 	for _, jobSchedule := range jobSchedules {
@@ -253,7 +268,7 @@ func (s *JobRootCauseService) evaluateBatch(ctx context.Context, jobSchedules ma
 		if !ok || sla == nil {
 			continue
 		}
-		finding := finder.FindInferredBreaches(ctx, target, durationEstimates, startOffsets, sla, nil, damperFactor, reqConfig.ReferenceTime)
+		finding := finder.FindInferredBreaches(ctx, target, durationEstimates, startOffsets, sla, nil, damperFactor, reqConfig.ReferenceTime, early)
 		// potential-first gate: without a breach origin there is nothing to explain
 		if finding == nil || len(finding.Origins) == 0 {
 			continue

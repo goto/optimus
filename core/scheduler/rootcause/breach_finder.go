@@ -32,9 +32,52 @@ type BreachFinding struct {
 	NodeByName map[scheduler.JobName]*scheduler.JobLineageSummary
 }
 
+// maxEarlyBreachProjection bounds the projected overrun so a large multiplier cannot
+// overflow time.Duration.
+const maxEarlyBreachProjection = 6 * time.Hour
+
+// EarlyBreachConfig tunes the projected-end rule, which flags a running job before its
+// inferred SLA passes. The engine cannot know how much longer a slow job will run, so it
+// assumes the job's overrun (how far past its baseline finish it is now) repeats
+// OverrunMultiplier more times: the job is flagged when now + OverrunMultiplier * overrun
+// lands past its inferred SLA.
+//
+// The zero value disables the rule. With a multiplier of 0 the projected end is "now",
+// so the rule collapses into the plain "now is past the inferred SLA" check anyway.
+type EarlyBreachConfig struct {
+	// OverrunMultiplier is k in "projected end = now + k * overrun"; <= 0 disables the rule.
+	OverrunMultiplier float64
+	// MinOverrun is the overrun a job must exceed before it can be flagged early; the
+	// root-cause service passes the runtime-delay threshold, so an early-flagged job
+	// always satisfies the RUNTIME_DELAY detection that follows.
+	MinOverrun time.Duration
+}
+
+// project returns the job's projection when it is flagged early on its projected end,
+// or nil when the rule does not apply: it is off, the job has no usable baseline, is not
+// running, or its overrun does not exceed MinOverrun. The overrun uses the same clock as
+// the runtime-delay measurement: reference time minus (task start + baseline).
+func (c EarlyBreachConfig) project(run *scheduler.JobRunSummary, baseline time.Duration, referenceTime time.Time) *scheduler.EarlyBreachProjection {
+	if c.OverrunMultiplier <= 0 || baseline <= 0 || run.TaskStartTime == nil || run.GetActualEndTime() != nil {
+		return nil
+	}
+	overrun := referenceTime.Sub(run.TaskStartTime.Add(baseline))
+	if overrun <= c.MinOverrun {
+		return nil
+	}
+	projected := time.Duration(min(c.OverrunMultiplier*float64(overrun), float64(maxEarlyBreachProjection)))
+	return &scheduler.EarlyBreachProjection{
+		OverrunMultiplier: c.OverrunMultiplier,
+		Overrun:           overrun,
+		ProjectedEnd:      referenceTime.Add(projected),
+	}
+}
+
 // FindInferredBreaches computes the inferred SLAs for a target's lineage, flags every
 // breaching job and derives the breach origins. It does not classify reasons; the caller
 // decides what to do with the origins. An empty Origins slice means nothing is breaching.
+// The early config adds the projected-end rule for running jobs; its zero value keeps the
+// plain inferred-SLA behavior.
 func (i *Identifier) FindInferredBreaches(
 	ctx context.Context,
 	jobTarget *scheduler.JobLineageSummary,
@@ -44,6 +87,7 @@ func (i *Identifier) FindInferredBreaches(
 	skipJobNames map[scheduler.JobName]bool,
 	damperFactor scheduler.DamperFactor,
 	referenceTime time.Time,
+	early EarlyBreachConfig,
 ) *BreachFinding {
 	finding := &BreachFinding{
 		InferredSLAs: map[scheduler.JobName]*time.Time{},
@@ -70,7 +114,7 @@ func (i *Identifier) FindInferredBreaches(
 
 	inferredSLAs, bottleneck := i.CalculateInferredSLAs(jobTarget, jobDurations, targetedSLA, damperFactor)
 	slaStates := populateJobSLAStates(jobDurations, startOffsets, inferredSLAs)
-	breachStates, nodeByName := i.findBreachStates(ctx, jobTarget, slaStates, bottleneck, skipJobNames, referenceTime)
+	breachStates, nodeByName := i.findBreachStates(ctx, jobTarget, slaStates, bottleneck, skipJobNames, referenceTime, early)
 	origins, originPaths := breachOrigins(jobTarget.JobName, bottleneck, slaStates, breachStates, nodeByName)
 
 	finding.InferredSLAs = inferredSLAs

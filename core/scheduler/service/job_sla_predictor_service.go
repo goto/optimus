@@ -160,7 +160,7 @@ func (s *JobSLAPredictorService) IdentifySLABreachesBatch(ctx context.Context, c
 	for _, combo := range combos {
 		result, err := s.computeBreaches(ctx, combo, reqConfig)
 		if err != nil {
-			s.l.Error("failed to compute SLA breaches for combo, skipping", "project", combo.ProjectName.String(), "group", combo.GroupName, "error", err)
+			s.l.Error("failed to compute SLA breaches for combo, skipping: project=%v group=%v error=%v", combo.ProjectName.String(), combo.GroupName, err)
 			me.Append(err)
 			continue
 		}
@@ -217,7 +217,7 @@ func (s *JobSLAPredictorService) computeBreaches(ctx context.Context, combo sche
 	// get jobs with details
 	jobsWithDetails, err := getJobWithDetails(ctx, s.l, s.jobDetailsGetter, combo.ProjectName, combo.JobNames, combo.Labels)
 	if err != nil {
-		s.l.Error("failed to get jobs with details, skipping SLA prediction", "error", err)
+		s.l.Error("failed to get jobs with details, skipping SLA prediction: error=%v", err)
 		return nil, err
 	}
 	if len(jobsWithDetails) == 0 {
@@ -241,7 +241,7 @@ func (s *JobSLAPredictorService) computeBreaches(ctx context.Context, combo sche
 	// get lineage
 	jobsWithLineageMap, err := s.jobLineageFetcher.GetJobLineage(ctx, jobSchedules, int(reqConfig.ScheduleRangeInHours.Hours()))
 	if err != nil {
-		s.l.Error("failed to get job lineage, skipping SLA prediction", "error", err)
+		s.l.Error("failed to get job lineage, skipping SLA prediction: error=%v", err)
 		return nil, err
 	}
 
@@ -250,7 +250,7 @@ func (s *JobSLAPredictorService) computeBreaches(ctx context.Context, combo sche
 	// get job durations estimation
 	jobDurations, err := s.durationEstimator.GetPercentileDurationByJobNames(ctx, reqConfig.ReferenceTime, uniqueJobNames)
 	if err != nil {
-		s.l.Error("failed to get job duration estimation, skipping SLA prediction", "error", err)
+		s.l.Error("failed to get job duration estimation, skipping SLA prediction: error=%v", err)
 		return nil, err
 	}
 
@@ -261,7 +261,7 @@ func (s *JobSLAPredictorService) computeBreaches(ctx context.Context, combo sche
 		jobStartOffsets, err = s.startDelayEstimator.GetPercentileStartDelayByJobNames(ctx, uniqueJobNames, reqConfig.ReferenceTime,
 			s.config.HistoricalStartConfig.LastNRuns, s.config.HistoricalStartConfig.Percentile)
 		if err != nil {
-			s.l.Error("failed to get historical start offsets, falling back to deadline-driven safe start", "error", err)
+			s.l.Error("failed to get historical start offsets, falling back to deadline-driven safe start: error=%v", err)
 			jobStartOffsets = map[scheduler.JobName]*time.Duration{}
 		}
 	}
@@ -377,7 +377,7 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 	if totalBreaches == 0 {
 		return
 	}
-	s.l.Info("potential SLA breaches found", "count", totalBreaches)
+	s.l.Info("potential SLA breaches found: count=%v", totalBreaches)
 
 	suppressed := s.predictedTargets(ctx, results)
 
@@ -390,7 +390,7 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 				continue
 			}
 			if suppressed[targetName] {
-				s.l.Info("skipping impacted job for alerting as its run was already predicted to breach", "job", targetName.String())
+				s.l.Info("skipping impacted job for alerting as its run was already predicted to breach: job=%v", targetName.String())
 				continue
 			}
 			team := s.resolveTeam(ctx, target.Tenant, teamCache)
@@ -465,13 +465,13 @@ func (s *JobSLAPredictorService) predictedTargets(ctx context.Context, results [
 
 	predicted, err := s.repo.GetPredictedTargetJobNames(ctx, targets)
 	if err != nil {
-		s.l.Error("failed to get predicted SLA targets, sending alerts without impacted job deduplication", "error", err)
+		s.l.Error("failed to get predicted SLA targets, sending alerts without impacted job deduplication: error=%v", err)
 		return suppressed
 	}
 	for _, jobName := range predicted {
 		suppressed[jobName] = true
 	}
-	s.l.Info("computed impacted job deduplication set", "count", len(suppressed))
+	s.l.Info("computed impacted job deduplication set: count=%v", len(suppressed))
 	return suppressed
 }
 
@@ -509,7 +509,7 @@ func (s *JobSLAPredictorService) storeBreachResults(ctx context.Context, results
 				slaTarget = *sla
 			}
 			if err := s.storePredictedSLABreach(ctx, jobTarget, slaTarget.UTC(), fullBreachesCausesPaths, reqConfig); err != nil {
-				s.l.Error("failed to store predicted SLA breaches", "error", err)
+				s.l.Error("failed to store predicted SLA breaches: error=%v", err)
 			}
 		}
 	}

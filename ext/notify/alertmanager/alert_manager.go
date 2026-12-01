@@ -220,7 +220,7 @@ func (a *AlertManager) worker(ctx context.Context) {
 		case e := <-a.alertChan:
 			logID, isDeduplicated, err := a.logEvent(ctx, e)
 			if err != nil {
-				a.logger.Error("failed to log event", "error", err)
+				a.logger.Error("failed to log event: error=%v", err)
 			}
 			if isDeduplicated {
 				a.countRootCauseAlert(e, rootCauseAlertsDedupedCounter, e.Labels[DefaultChannelLabel])

@@ -80,7 +80,7 @@ func (a *AlertLogProvider) shouldDeduplicate(ctx context.Context, alert *alertma
 	since := alertAt.Add(-time.Duration(dedupConfig.WindowMinutes) * time.Minute)
 	exists, err := a.repo.HasRecentAlert(ctx, alert.AlertType, dedupValues, since)
 	if err != nil {
-		a.logger.Error("alert-manager: dedup check failed, sending alert anyway", "alert", alert.AlertType, "error", err)
+		a.logger.Error("alert-manager: dedup check failed, sending alert anyway: alert=%v error=%v", alert.AlertType, err)
 		return false
 	}
 

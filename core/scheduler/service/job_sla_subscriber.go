@@ -98,11 +98,11 @@ func (s *JobSLAPredictorService) identifyFromIncidents(ctx context.Context, comb
 				}
 				slaDuration, err := details.SLADuration()
 				if err != nil || slaDuration == 0 {
-					s.l.Debug("impacted job has no SLA configured, skipping final warning", "job", impacted.JobName.String())
+					s.l.Debug("impacted job has no SLA configured, skipping final warning: job=%v", impacted.JobName.String())
 					continue
 				}
 				if details.Job == nil {
-					s.l.Warn("impacted job has no tenant information, skipping final warning", "job", impacted.JobName.String())
+					s.l.Warn("impacted job has no tenant information, skipping final warning: job=%v", impacted.JobName.String())
 					continue
 				}
 				team := s.resolveTeam(ctx, details.Job.Tenant, teamCache)
@@ -170,12 +170,12 @@ func (s *JobSLAPredictorService) impactedJobDetails(ctx context.Context, impacte
 
 	jobs, err := s.jobDetailsGetter.GetJobs(ctx, impacted.ProjectName, []string{impacted.JobName.String()})
 	if err != nil {
-		s.l.Error("failed to fetch impacted job for final warning, skipping", "job", impacted.JobName.String(), "error", err)
+		s.l.Error("failed to fetch impacted job for final warning, skipping: job=%v error=%v", impacted.JobName.String(), err)
 		cache[impacted.JobName] = nil
 		return nil, false
 	}
 	if len(jobs) == 0 {
-		s.l.Warn("impacted job no longer exists, skipping final warning", "job", impacted.JobName.String())
+		s.l.Warn("impacted job no longer exists, skipping final warning: job=%v", impacted.JobName.String())
 		cache[impacted.JobName] = nil
 		return nil, false
 	}

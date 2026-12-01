@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"github.com/goto/salt/log"
@@ -22,6 +23,17 @@ type JobDetailsGetter interface {
 	// GetJobsByLabelsMultiValue is like GetJobsByLabels but each key may match any of several
 	// values (OR'd within a key, AND'd across keys).
 	GetJobsByLabelsMultiValue(ctx context.Context, projectName tenant.ProjectName, labels map[string][]string) ([]*scheduler.JobWithDetails, error)
+}
+
+// jobNamesOf lists the job names in the map, sorted, so log lines show names instead of
+// pointer addresses.
+func jobNamesOf(jobs map[scheduler.JobName]*scheduler.JobWithDetails) []string {
+	names := make([]string, 0, len(jobs))
+	for name := range jobs {
+		names = append(names, name.String())
+	}
+	sort.Strings(names)
+	return names
 }
 
 // getJobWithDetails fetches jobs matching the given names and/or labels within one project,
@@ -47,8 +59,8 @@ func getJobWithDetails(ctx context.Context, l log.Logger, jobDetailsGetter JobDe
 			filteredJobsByName[job.Name] = job
 			filteredJobMerged[job.Name] = job
 		}
-		l.Info("[getJobWithDetails] fetched jobs by names", "count", len(filteredJobsByName))
-		l.Info("[getJobWithDetails] jobs fetched by names", "jobs", filteredJobsByName)
+		l.Info("[getJobWithDetails] fetched jobs by names: count=%v", len(filteredJobsByName))
+		l.Info("[getJobWithDetails] jobs fetched by names: jobs=%v", jobNamesOf(filteredJobsByName))
 	}
 
 	if len(labels) > 0 {
@@ -63,15 +75,15 @@ func getJobWithDetails(ctx context.Context, l log.Logger, jobDetailsGetter JobDe
 			filteredJobByLabel[job.Name] = job
 			filteredJobMerged[job.Name] = job
 		}
-		l.Info("[getJobWithDetails] fetched jobs by labels", "count", len(filteredJobByLabel))
-		l.Info("[getJobWithDetails] jobs fetched by labels", "jobs", filteredJobByLabel)
+		l.Info("[getJobWithDetails] fetched jobs by labels: count=%v", len(filteredJobByLabel))
+		l.Info("[getJobWithDetails] jobs fetched by labels: jobs=%v", jobNamesOf(filteredJobByLabel))
 	}
 
 	filteredJobSchedules := []*scheduler.JobWithDetails{}
 	for _, job := range filteredJobMerged {
 		filteredJobSchedules = append(filteredJobSchedules, job)
 	}
-	l.Info("[getJobWithDetails] total jobs fetched after merging by names and labels", "count", len(filteredJobSchedules))
+	l.Info("[getJobWithDetails] total jobs fetched after merging by names and labels: count=%v", len(filteredJobSchedules))
 
 	return filteredJobSchedules, nil
 }
@@ -97,7 +109,7 @@ func getJobWithDetailsMultiValue(ctx context.Context, l log.Logger, jobDetailsGe
 		for _, job := range jobsWithDetails {
 			filteredJobMerged[job.Name] = job
 		}
-		l.Info("[getJobWithDetailsMultiValue] fetched jobs by names", "count", len(filteredJobMerged))
+		l.Info("[getJobWithDetailsMultiValue] fetched jobs by names: count=%v", len(filteredJobMerged))
 	}
 
 	if len(labels) > 0 {
@@ -111,14 +123,14 @@ func getJobWithDetailsMultiValue(ctx context.Context, l log.Logger, jobDetailsGe
 		for _, job := range jobsWithDetails {
 			filteredJobMerged[job.Name] = job
 		}
-		l.Info("[getJobWithDetailsMultiValue] fetched jobs by labels", "count", len(filteredJobMerged))
+		l.Info("[getJobWithDetailsMultiValue] fetched jobs by labels: count=%v", len(filteredJobMerged))
 	}
 
 	filteredJobs := make([]*scheduler.JobWithDetails, 0, len(filteredJobMerged))
 	for _, job := range filteredJobMerged {
 		filteredJobs = append(filteredJobs, job)
 	}
-	l.Info("[getJobWithDetailsMultiValue] total jobs fetched after merging by names and labels", "count", len(filteredJobs))
+	l.Info("[getJobWithDetailsMultiValue] total jobs fetched after merging by names and labels: count=%v", len(filteredJobs))
 
 	return filteredJobs, nil
 }
@@ -128,30 +140,30 @@ func getJobWithDetailsMultiValue(ctx context.Context, l log.Logger, jobDetailsGe
 // as they cannot be evaluated against a deadline.
 func getTargetedSLA(l log.Logger, jobs []*scheduler.JobWithDetails, jobSchedules map[scheduler.JobName]*scheduler.JobSchedule) map[scheduler.JobName]*time.Time {
 	targetedSLAByJobName := make(map[scheduler.JobName]*time.Time)
-	l.Info("getting targeted SLAs for jobs", "count", len(jobs))
+	l.Info("getting targeted SLAs for jobs: count=%v", len(jobs))
 	for _, job := range jobs {
 		if job.Schedule == nil {
-			l.Warn("job does not have schedule, skipping SLA prediction", "job", job.Name)
+			l.Warn("job does not have schedule, skipping SLA prediction: job=%v", job.Name)
 			continue
 		}
 		slaDuration, err := job.SLADuration()
 		if err != nil {
-			l.Warn("failed to get SLA duration for job", "job", job.Name, "error", err)
+			l.Warn("failed to get SLA duration for job: job=%v error=%v", job.Name, err)
 			continue
 		}
 		if slaDuration == 0 {
-			l.Warn("SLA duration is not set for job, skipping SLA prediction", "job", job.Name)
+			l.Warn("SLA duration is not set for job, skipping SLA prediction: job=%v", job.Name)
 			continue
 		}
 		schedule, ok := jobSchedules[job.Name]
 		if !ok {
-			l.Warn("failed to get scheduled at for job", "job", job.Name)
+			l.Warn("failed to get scheduled at for job: job=%v", job.Name)
 			continue
 		}
 		sla := schedule.ScheduledAt.Add(time.Duration(slaDuration) * time.Second)
 		targetedSLAByJobName[job.Name] = &sla
 	}
-	l.Info("total targeted SLAs found", "count", len(targetedSLAByJobName))
+	l.Info("total targeted SLAs found: count=%v", len(targetedSLAByJobName))
 	// jobs not having targeted SLA will be skipped
 	jobsSkipped := []string{}
 	for _, job := range jobs {
@@ -160,7 +172,7 @@ func getTargetedSLA(l log.Logger, jobs []*scheduler.JobWithDetails, jobSchedules
 		}
 	}
 	if len(jobsSkipped) > 0 {
-		l.Info("jobs skipped due to no targeted SLA found", "jobs", jobsSkipped)
+		l.Info("jobs skipped due to no targeted SLA found: jobs=%v", jobsSkipped)
 	}
 
 	return targetedSLAByJobName
@@ -171,34 +183,34 @@ func getTargetedSLA(l log.Logger, jobs []*scheduler.JobWithDetails, jobSchedules
 // skipped, as there is nothing to evaluate.
 func getJobSchedules(l log.Logger, jobs []*scheduler.JobWithDetails, scheduleRangeInHours time.Duration, referenceTime time.Time) map[scheduler.JobName]*scheduler.JobSchedule {
 	jobSchedules := make(map[scheduler.JobName]*scheduler.JobSchedule)
-	l.Info("jobs to get schedules for", "count", len(jobs))
+	l.Info("jobs to get schedules for: count=%v", len(jobs))
 	for _, job := range jobs {
 		if job.Schedule == nil {
 			continue
 		}
 		nextScheduledAt, err := job.Schedule.GetNextSchedule(referenceTime)
 		if err != nil {
-			l.Warn("failed to get scheduled at for job, skipping SLA prediction", "job", job.Name, "error", err)
+			l.Warn("failed to get scheduled at for job, skipping SLA prediction: job=%v error=%v", job.Name, err)
 			continue
 		}
 
 		prevScheduledAt, err := job.Schedule.GetPreviousSchedule(referenceTime)
 		if err != nil {
-			l.Warn("failed to get previous scheduled at for job, skipping SLA prediction", "job", job.Name, "error", err)
+			l.Warn("failed to get previous scheduled at for job, skipping SLA prediction: job=%v error=%v", job.Name, err)
 			continue
 		}
 
 		var scheduledAt time.Time
 		if nextScheduledAt.Sub(referenceTime).Milliseconds() < scheduleRangeInHours.Milliseconds() {
-			l.Debug("using next scheduled at for job within schedule range", "job", job.Name)
+			l.Debug("using next scheduled at for job within schedule range: job=%v", job.Name)
 			scheduledAt = nextScheduledAt
 		} else if referenceTime.Sub(prevScheduledAt).Milliseconds() < scheduleRangeInHours.Milliseconds() {
-			l.Debug("using previous scheduled at for job within schedule range", "job", job.Name)
+			l.Debug("using previous scheduled at for job within schedule range: job=%v", job.Name)
 			scheduledAt = prevScheduledAt
 		}
 
 		if scheduledAt.IsZero() {
-			l.Warn("no scheduled at found for job in the next schedule range, skipping SLA prediction", "job", job.Name)
+			l.Warn("no scheduled at found for job in the next schedule range, skipping SLA prediction: job=%v", job.Name)
 			continue
 		}
 
@@ -207,7 +219,7 @@ func getJobSchedules(l log.Logger, jobs []*scheduler.JobWithDetails, scheduleRan
 			ScheduledAt: scheduledAt,
 		}
 	}
-	l.Info("total job schedules found", "count", len(jobSchedules))
+	l.Info("total job schedules found: count=%v", len(jobSchedules))
 	// jobs not having schedule within the range will be skipped
 	jobsSkipped := []string{}
 	for _, job := range jobs {
@@ -216,7 +228,7 @@ func getJobSchedules(l log.Logger, jobs []*scheduler.JobWithDetails, scheduleRan
 		}
 	}
 	if len(jobsSkipped) > 0 {
-		l.Info("jobs skipped due to no schedule within the range", "jobs", jobsSkipped)
+		l.Info("jobs skipped due to no schedule within the range: jobs=%v", jobsSkipped)
 	}
 	return jobSchedules
 }

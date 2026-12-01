@@ -48,7 +48,7 @@ func (j *JobLineageService) GetJobExecutionSummary(ctx context.Context, jobSched
 
 	downstreamLineages, err := j.lineageBuilder.BuildLineage(ctx, jobSchedules, windowHours)
 	if err != nil {
-		j.l.Error("failed to get job lineage", "error", err)
+		j.l.Error("failed to get job lineage: error=%v", err)
 		return nil, err
 	}
 
@@ -76,7 +76,7 @@ func (j *JobLineageService) generateLineageExecutionSummary(ctx context.Context,
 	})
 
 	if err := j.enrichWithHistoricalDurations(ctx, result); err != nil {
-		j.l.Error("failed to enrich job run lineage with historical durations", "error", err)
+		j.l.Error("failed to enrich job run lineage with historical durations: error=%v", err)
 		// prioritize returning the lineage information even if the enrichment fails
 	}
 
@@ -110,8 +110,8 @@ func (j *JobLineageService) enrichWithHistoricalDurations(ctx context.Context, l
 		durations, err := j.durationEstimator.GetPercentileDurationByJobNames(ctx, jobNames, lookup.operators(),
 			lookup.referenceTime, j.historicalDurationLastNRuns, j.historicalDurationPercentile)
 		if err != nil {
-			j.l.Error("failed to get historical durations",
-				"hook", lookup.hookName, "reference_time", lookup.referenceTime, "error", err)
+			j.l.Error("failed to get historical durations: hook=%v reference_time=%v error=%v",
+				lookup.hookName, lookup.referenceTime, err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -185,7 +185,7 @@ func (j *JobLineageService) GetJobLineage(ctx context.Context, jobSchedules map[
 	}
 	jobLineages, err := j.lineageBuilder.BuildLineage(ctx, schedules, validLineageIntervalInHours)
 	if err != nil {
-		j.l.Error("failed to get job lineage", "error", err)
+		j.l.Error("failed to get job lineage: error=%v", err)
 		return nil, err
 	}
 

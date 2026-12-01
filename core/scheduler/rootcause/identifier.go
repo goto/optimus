@@ -157,9 +157,9 @@ func (i *Identifier) Identify(
 	}
 	path := fullBreachesCauses[chosen.JobName]
 	if demoted := demoteBelowMinRootCauseDelay(chosen, i.minRootCauseDelay); demoted != chosen {
-		i.l.Info("root cause delay below min_root_cause_delay_seconds, keeping unknown reason",
-			"job", chosen.JobName, "classified_reason", chosen.Reason,
-			"induced_delay", chosen.Evidence.InducedDelay, "min_root_cause_delay", i.minRootCauseDelay)
+		i.l.Info("root cause delay below min_root_cause_delay_seconds, keeping unknown reason: job=%v classified_reason=%v induced_delay=%v min_root_cause_delay=%v",
+			chosen.JobName, chosen.Reason,
+			chosen.Evidence.InducedDelay, i.minRootCauseDelay)
 		chosen = demoted
 		if len(path) > 0 {
 			path = append([]*scheduler.JobState(nil), path...)
@@ -214,9 +214,9 @@ func (i *Identifier) classify(ctx context.Context, rootCauses, breachFullPaths [
 		// a started job with a known estimate cannot breach without being slow or late,
 		// so landing on UNKNOWN here means the run data disagrees with itself
 		if best.Reason == scheduler.ReasonUnknown && best.JobRun.TaskStartTime != nil && best.EstimatedDuration != nil {
-			i.l.Warn("started root cause classified as unknown", "job", best.JobName,
-				"task_start", best.JobRun.TaskStartTime, "task_end", best.JobRun.TaskEndTime,
-				"estimated_duration", best.EstimatedDuration, "inferred_sla", best.InferredSLA)
+			i.l.Warn("started root cause classified as unknown: job=%v task_start=%v task_end=%v estimated_duration=%v inferred_sla=%v", best.JobName,
+				best.JobRun.TaskStartTime, best.JobRun.TaskEndTime,
+				best.EstimatedDuration, best.InferredSLA)
 		}
 
 		// STARTED_LATE surviving escalation means no upstream explains it either; report
@@ -386,7 +386,7 @@ func (i *Identifier) pendingSensorsFor(ctx context.Context, jobName scheduler.Jo
 	key := JobRunKey{Project: tnnt.ProjectName(), JobName: jobName, ScheduledAt: scheduledAt}
 	pending, err := i.pendingSensorGetter.GetPendingSensors(ctx, []JobRunKey{key})
 	if err != nil {
-		i.l.Error("failed to fetch pending sensors while escalating root cause, classifying without them", "job", jobName, "error", err)
+		i.l.Error("failed to fetch pending sensors while escalating root cause, classifying without them: job=%v error=%v", jobName, err)
 		return nil
 	}
 	return pending[key.String()]
@@ -409,7 +409,7 @@ func (i *Identifier) pendingSensors(ctx context.Context, causes map[scheduler.Jo
 	}
 	pending, err := i.pendingSensorGetter.GetPendingSensors(ctx, keys)
 	if err != nil {
-		i.l.Error("failed to fetch pending sensors, classifying without them", "error", err)
+		i.l.Error("failed to fetch pending sensors, classifying without them: error=%v", err)
 		return nil
 	}
 	return pending
@@ -449,7 +449,7 @@ func (i *Identifier) CalculateInferredSLAs(jobTarget *scheduler.JobLineageSummar
 
 	lowestDamperCoeff := damperFactor.InitialDamper()
 
-	i.l.Info("damper coefficient used for inferred SLA calculation", "damper_coeff", damperFactor.Alpha)
+	i.l.Info("damper coefficient used for inferred SLA calculation: damper_coeff=%v", damperFactor.Alpha)
 
 	// bestByNodeLevel holds the tightest inferred SLA seen for a (job, level) pair; it is the
 	// pruning key that keeps the relaxation bounded even on graphs with many overlapping paths.
@@ -491,14 +491,14 @@ func (i *Identifier) CalculateInferredSLAs(jobTarget *scheduler.JobLineageSummar
 		for _, upstreamJob := range current.job.Upstreams {
 			// do not set inferred sla from a job which has no valid job runs
 			if !upstreamJob.HasRuns() {
-				i.l.Debug("upstream job does not have associated runs to attach SLA. skipping remaining upstreams for this table", "upstream", upstreamJob.JobName, "targetJob", jobTarget.JobName)
+				i.l.Debug("upstream job does not have associated runs to attach SLA. skipping remaining upstreams for this table: upstream=%v targetJob=%v", upstreamJob.JobName, jobTarget.JobName)
 				continue
 			}
 			// cycle guard: if the upstream already appears on the path from the target
 			// to the current entry, following it would form a back-edge.
 			cyclic := slices.Contains(current.path, upstreamJob.JobName)
 			if cyclic {
-				i.l.Warn("cycle detected in lineage, skipping upstream", "upstream", upstreamJob.JobName, "path", current.path)
+				i.l.Warn("cycle detected in lineage, skipping upstream: upstream=%v path=%v", upstreamJob.JobName, current.path)
 				continue
 			}
 
@@ -523,7 +523,7 @@ func (i *Identifier) CalculateInferredSLAs(jobTarget *scheduler.JobLineageSummar
 		}
 	}
 
-	i.l.Info("lowest damper coefficient used in inferred SLA calculation", "damper_coeff", lowestDamperCoeff)
+	i.l.Info("lowest damper coefficient used in inferred SLA calculation: damper_coeff=%v", lowestDamperCoeff)
 
 	return inferredSLAs, bottleneck
 }
@@ -563,19 +563,19 @@ func (i *Identifier) findBreachStates(
 		nodeByName[job.JobName] = job
 
 		if !job.IsEnabled {
-			i.l.Info("skipping job for SLA breach check as it's disabled", "job", job.JobName)
+			i.l.Info("skipping job for SLA breach check as it's disabled: job=%v", job.JobName)
 			continue
 		}
 		if jobSLAStates[job.JobName] == nil || jobSLAStates[job.JobName].InferredSLA == nil || jobSLAStates[job.JobName].EstimatedDuration == nil { // less likely occur, but just in case
 			continue
 		}
 		if !job.HasRuns() {
-			i.l.Info("skipping job for SLA breach check as it has no job run associated", "job", job.JobName)
+			i.l.Info("skipping job for SLA breach check as it has no job run associated: job=%v", job.JobName)
 			continue
 		}
 
 		if skipJobNames[job.JobName] {
-			i.l.Info("skipping job for SLA breach check as it's in the skip list", "job", job.JobName)
+			i.l.Info("skipping job for SLA breach check as it's in the skip list: job=%v", job.JobName)
 			if job.JobName == jobTarget.JobName {
 				continue
 			}
@@ -590,14 +590,14 @@ func (i *Identifier) findBreachStates(
 			// branch's run happens to look fine.
 			runs := job.DistinctRuns()
 			if len(runs) > 1 {
-				i.l.Info("job reached at multiple runs in one lineage, checking each for breach", "job", job.JobName, "runs", len(runs))
+				i.l.Info("job reached at multiple runs in one lineage, checking each for breach: job=%v runs=%v", job.JobName, len(runs))
 			}
 			var state *scheduler.JobState
 			for _, jobRun := range runs {
 				if oldScheduled, err := i.scheduledChangeGetter.GetRecentScheduleChange(ctx, job.JobName, job.Tenant, jobRun.ScheduledAt); err != nil {
-					i.l.Error("failed to get recent schedule change for job, check the breach anyway", "job", job.JobName, "error", err)
+					i.l.Error("failed to get recent schedule change for job, check the breach anyway: job=%v error=%v", job.JobName, err)
 				} else if oldScheduled != "" {
-					i.l.Info("skipping run for SLA breach check as it has recent schedule change", "job", job.JobName, "old_scheduled_at", oldScheduled, "new_scheduled_at", jobRun.ScheduledAt)
+					i.l.Info("skipping run for SLA breach check as it has recent schedule change: job=%v old_scheduled_at=%v new_scheduled_at=%v", job.JobName, oldScheduled, jobRun.ScheduledAt)
 					continue
 				}
 
@@ -633,7 +633,7 @@ func (i *Identifier) findBreachStates(
 			}
 			if state != nil {
 				jobBreachStates[job.JobName] = state
-				i.l.Info("potential SLA breach found", "job", job.JobName, "inferred_sla", inferredSLA, "duration", jobSLAStates[job.JobName].EstimatedDuration, "level", bottleneck.Level[job.JobName])
+				i.l.Info("potential SLA breach found: job=%v inferred_sla=%v duration=%v level=%v", job.JobName, inferredSLA, jobSLAStates[job.JobName].EstimatedDuration, bottleneck.Level[job.JobName])
 			}
 		}
 

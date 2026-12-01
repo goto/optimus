@@ -1165,7 +1165,7 @@ func TestJobRunSummary_GetState(t *testing.T) {
 	})
 }
 
-func TestClipLineageRunsToReferenceTime(t *testing.T) {
+func TestClipLineageRunsAsOf_FieldHandling(t *testing.T) {
 	referenceTime := time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC)
 	before := referenceTime.Add(-1 * time.Hour)
 	after := referenceTime.Add(1 * time.Hour)
@@ -1205,7 +1205,8 @@ func TestClipLineageRunsToReferenceTime(t *testing.T) {
 		assert.Nil(t, run.TaskEndTime, "field exactly at referenceTime must be clipped")
 		assert.Equal(t, &before, run.HookStartTime)
 		assert.Nil(t, run.HookEndTime)
-		assert.Empty(t, run.JobStatus, "JobStatus must be reset since something was clipped")
+		assert.Equal(t, scheduler.StateRunning.String(), run.JobStatus,
+			"the run had started before the reference time and reads as running as of it")
 	})
 
 	t.Run("does not touch JobStatus when nothing was clipped", func(t *testing.T) {
@@ -1481,7 +1482,7 @@ func TestClipLineageRunsAsOf(t *testing.T) {
 			JobStartTime: &before, TaskStartTime: &before, TaskEndTime: &after, JobEndTime: &after,
 		}
 
-		scheduler.ClipLineageRunsAsOf(lineageOf(run), referenceTime)
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
 
 		assert.Nil(t, run.TaskEndTime)
 		assert.Nil(t, run.JobEndTime)
@@ -1496,7 +1497,7 @@ func TestClipLineageRunsAsOf(t *testing.T) {
 			WaitStartTime: &before, WaitEndTime: &after, TaskStartTime: &after, TaskEndTime: &after,
 		}
 
-		scheduler.ClipLineageRunsAsOf(lineageOf(run), referenceTime)
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
 
 		assert.Equal(t, scheduler.StateWaitUpstream, run.GetState())
 	})
@@ -1507,7 +1508,7 @@ func TestClipLineageRunsAsOf(t *testing.T) {
 			JobStartTime: &after, TaskStartTime: &after, TaskEndTime: &after,
 		}
 
-		scheduler.ClipLineageRunsAsOf(lineageOf(run), referenceTime)
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
 
 		assert.Empty(t, run.JobStatus)
 		assert.Equal(t, scheduler.StateNotScheduled, run.GetState())
@@ -1519,21 +1520,22 @@ func TestClipLineageRunsAsOf(t *testing.T) {
 			TaskStartTime: &before, TaskEndTime: &before, JobEndTime: &before,
 		}
 
-		scheduler.ClipLineageRunsAsOf(lineageOf(run), referenceTime)
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
 
 		assert.Equal(t, "success", run.JobStatus)
 		assert.Equal(t, &before, run.TaskEndTime)
 		assert.True(t, run.IsFinished())
 	})
 
-	t.Run("the plain clip still resets the status", func(t *testing.T) {
+	t.Run("a run recorded as finished but starting after the reference time reads as not scheduled", func(t *testing.T) {
 		run := &scheduler.JobRunSummary{
 			JobName: "job-A", ScheduledAt: scheduledAt, JobStatus: "success",
-			TaskStartTime: &before, TaskEndTime: &after,
+			TaskStartTime: &after, TaskEndTime: &after, JobEndTime: &after,
 		}
 
 		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
 
 		assert.Empty(t, run.JobStatus)
+		assert.Equal(t, scheduler.StateNotScheduled, run.GetState())
 	})
 }

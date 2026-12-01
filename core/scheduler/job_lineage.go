@@ -205,64 +205,63 @@ func sortRunsByKey(runs map[string]*JobRunSummary) []*JobRunSummary {
 	return out
 }
 
-// ClipLineageRunsToReferenceTime walks the lineage and hides any observed run timestamp that
-// falls at or after referenceTime
+// ClipLineageRunsToReferenceTime walks the lineage and hides any observed run timestamp that falls at or
+// after referenceTime, so the lineage reads exactly as it stood at that moment. The stored
+// status no longer describes the run once something was hidden, so it is reset; a run that
+// still has a start left is reported as running instead, so its state reads as in flight
+// rather than not scheduled.
 func ClipLineageRunsToReferenceTime(lineages map[JobName]*JobLineageSummary, referenceTime time.Time) {
-	clipLineageRuns(lineages, referenceTime, false)
-}
-
-// ClipLineageRunsAsOf is ClipLineageRunsToReferenceTime for callers that must see the lineage
-// exactly as it stood at referenceTime: a run that had already started by then keeps a running
-// status instead of losing it, so its state reads as in flight rather than not scheduled.
-func ClipLineageRunsAsOf(lineages map[JobName]*JobLineageSummary, referenceTime time.Time) {
-	clipLineageRuns(lineages, referenceTime, true)
-}
-
-func clipLineageRuns(lineages map[JobName]*JobLineageSummary, referenceTime time.Time, keepRunning bool) {
 	visited := map[*JobLineageSummary]bool{}
 	for _, lineage := range lineages {
-		clipLineageNode(lineage, referenceTime, keepRunning, visited)
+		clipLineageNode(lineage, referenceTime, visited)
 	}
 }
 
-func clipLineageNode(node *JobLineageSummary, referenceTime time.Time, keepRunning bool, visited map[*JobLineageSummary]bool) {
+func clipLineageNode(node *JobLineageSummary, referenceTime time.Time, visited map[*JobLineageSummary]bool) {
 	if node == nil || visited[node] {
 		return
 	}
 	visited[node] = true
 
 	for _, run := range node.RunsByDownstream {
-		clipJobRunToReferenceTime(run, referenceTime, keepRunning)
+		clipJobRunToReferenceTime(run, referenceTime)
 	}
 	for _, upstream := range node.Upstreams {
-		clipLineageNode(upstream, referenceTime, keepRunning, visited)
+		clipLineageNode(upstream, referenceTime, visited)
 	}
 }
 
 // clipJobRunToReferenceTime hides every timestamp at or after referenceTime. The stored status
-// no longer describes the run once something was hidden, so it is reset; with keepRunning, a
-// run that still has a start left is reported as running instead.
-func clipJobRunToReferenceTime(run *JobRunSummary, referenceTime time.Time, keepRunning bool) {
+// no longer describes the run once something was hidden, so it is reset; a run that still has
+// a start left is reported as running instead.
+func clipJobRunToReferenceTime(run *JobRunSummary, referenceTime time.Time) {
 	if run == nil {
 		return
 	}
 
 	clipped := false
-	for _, field := range []**time.Time{
-		&run.JobStartTime, &run.JobEndTime, &run.WaitStartTime, &run.WaitEndTime,
-		&run.TaskStartTime, &run.TaskEndTime, &run.HookStartTime, &run.HookEndTime,
-	} {
-		if *field != nil && !(*field).Before(referenceTime) {
-			*field = nil
+	// nilAtOrAfter make timestamp to be nil for at or after the reference time, because such a
+	// moment had not happened yet as of the reference time.
+	nilAtOrAfter := func(timestamp **time.Time) {
+		if *timestamp != nil && !(*timestamp).Before(referenceTime) {
+			*timestamp = nil
 			clipped = true
 		}
 	}
+	nilAtOrAfter(&run.WaitStartTime)
+	nilAtOrAfter(&run.WaitEndTime)
+	nilAtOrAfter(&run.JobStartTime)
+	nilAtOrAfter(&run.JobEndTime)
+	nilAtOrAfter(&run.TaskStartTime)
+	nilAtOrAfter(&run.TaskEndTime)
+	nilAtOrAfter(&run.HookStartTime)
+	nilAtOrAfter(&run.HookEndTime)
 
 	if !clipped {
 		return
 	}
 	run.JobStatus = ""
-	if keepRunning && (run.JobStartTime != nil || run.WaitStartTime != nil || run.TaskStartTime != nil || run.HookStartTime != nil) {
+	if run.JobStartTime != nil || run.WaitStartTime != nil || run.TaskStartTime != nil || run.HookStartTime != nil {
 		run.JobStatus = StateRunning.String()
 	}
 }

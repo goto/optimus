@@ -1590,3 +1590,90 @@ func TestJobRootCauseService_ReferenceTimeIsAsOf(t *testing.T) {
 		assert.True(t, incidents[0].Incident.Details.Reasons[0].IsJobFinished)
 	})
 }
+
+// The early-breach rule judges a running job, so on a past reference time it must see the
+// job as it was running then, not as it was later recorded.
+func TestJobRootCauseService_EarlyBreachIsAsOf(t *testing.T) {
+	ctx := context.Background()
+	projectName := tenant.ProjectName("p_root")
+	tnnt := rcTestTenant()
+
+	base := time.Date(2026, 10, 26, 10, 0, 0, 0, time.UTC)
+	referenceTime := base.Add(3*time.Hour + 10*time.Minute) // 13:10
+	targetScheduledAt := base.Add(2 * time.Hour)            // 12:00, SLA 14:00
+
+	jobWithDetails := &scheduler.JobWithDetails{
+		Name: "job_target",
+		Job:  &scheduler.Job{Tenant: tnnt, Name: "job_target"},
+		Schedule: &scheduler.Schedule{
+			StartDate: base.Add(-48 * time.Hour),
+			Interval:  "0 6,12,18 * * *",
+		},
+		Alerts: []scheduler.Alert{{On: scheduler.EventCategorySLAMiss, Config: map[string]string{"duration": "2h"}}},
+	}
+
+	targetBaseline := 30 * time.Minute
+	upstreamBaseline := 64 * time.Minute
+	evaluate := func(t *testing.T, targetRun *scheduler.JobRunSummary, multiplier float64) []*scheduler.SLABreachIncidentWithImpacts {
+		t.Helper()
+
+		upstreamRun := rcMakeRun("job_upstream", base, 1*time.Hour, rcPtr(base), rcPtr(base.Add(64*time.Minute)), "success")
+		upstreamRun.JobEndTime = upstreamRun.TaskEndTime
+		lineage := rcMakeLineage("job_target", tnnt, targetRun, rcMakeLineage("job_upstream", tnnt, upstreamRun))
+
+		detailsGetter := &mockRootCauseDetailsGetter{}
+		detailsGetter.On("GetJobs", ctx, projectName, []string{"job_target"}).Return([]*scheduler.JobWithDetails{jobWithDetails}, nil).Once()
+		lineageFetcher := &mockRootCauseLineageFetcher{}
+		lineageFetcher.On("GetJobLineage", ctx, mock.Anything, 2).
+			Return(map[scheduler.JobName]*scheduler.JobLineageSummary{"job_target": lineage}, nil).Once()
+		estimator := &mockRootCauseDurationEstimator{}
+		estimator.On("GetPercentileDurationByJobNames", ctx, referenceTime, mock.Anything).
+			Return(map[scheduler.JobName]*time.Duration{"job_target": &targetBaseline, "job_upstream": &upstreamBaseline}, nil).Once()
+
+		svc := service.NewJobRootCauseService(
+			log.NewNoop(),
+			config.RootCauseAlertConfig{RuntimeDelayThresholdMinutes: 30, SchedulerDelayMinutesPerDepth: 2.5, ThirdPartyDelayThresholdSeconds: 600},
+			rcPotentialConfig(), detailsGetter, lineageFetcher, estimator, nil, rcScheduleChangeGetter(),
+			&mockIncidentRepository{}, []string{"dex"}, &mockRootCauseNotifier{}, &mockProjectTeamGetter{},
+		)
+		incidents, err := svc.IdentifySLABreachRootCause(ctx, service.RootCauseRequestConfig{
+			ProjectNames:                 []tenant.ProjectName{projectName},
+			JobNames:                     []scheduler.JobName{"job_target"},
+			ReferenceTime:                referenceTime,
+			ScheduleRangeInHours:         2 * time.Hour,
+			EarlyBreachOverrunMultiplier: multiplier,
+		})
+		assert.NoError(t, err)
+		return incidents
+	}
+
+	// recorded later: the target ended at 17:00, long after the reference time
+	end := base.Add(7 * time.Hour)
+	recordedFinished := func() *scheduler.JobRunSummary {
+		run := rcMakeRun("job_target", targetScheduledAt, 2*time.Hour, rcPtr(targetScheduledAt), rcPtr(end), "success")
+		run.JobEndTime = rcPtr(end)
+		return run
+	}
+
+	t.Run("flags a job that was running late at the reference time, whatever was recorded after", func(t *testing.T) {
+		// 40m over its 30m baseline; k=2 projects 13:10 + 80m = 14:30, past the 14:00 SLA
+		incidents := evaluate(t, recordedFinished(), 2)
+
+		if assert.Len(t, incidents, 1) && assert.Len(t, incidents[0].Incident.Details.Reasons, 1) {
+			reason := incidents[0].Incident.Details.Reasons[0]
+			assert.Equal(t, "job_target", incidents[0].Incident.Key.JobName.String())
+			assert.Equal(t, int((40 * time.Minute).Seconds()), reason.InducedDelaySeconds)
+			assert.False(t, reason.IsJobFinished)
+			if assert.NotNil(t, reason.Evidence) && assert.Len(t, reason.Evidence.BreachSources, 1) && assert.NotNil(t, reason.Evidence.BreachSources[0].EarlyBreach) {
+				early := reason.Evidence.BreachSources[0].EarlyBreach
+				assert.Equal(t, 2.0, early.OverrunMultiplier)
+				assert.Equal(t, int((40 * time.Minute).Seconds()), early.OverrunSeconds)
+				assert.Equal(t, referenceTime.Add(80*time.Minute).UTC(), early.ProjectedEnd)
+			}
+		}
+	})
+
+	t.Run("a multiplier of 0 leaves the plain behavior: not past its SLA yet, nothing to report", func(t *testing.T) {
+		assert.Empty(t, evaluate(t, recordedFinished(), 0))
+	})
+}

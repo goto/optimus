@@ -650,6 +650,10 @@ func (i *Identifier) findBreachStates(
 			if state != nil {
 				jobBreachStates[job.JobName] = state
 				i.l.Info("potential SLA breach found: job=%v inferred_sla=%v duration=%v level=%v", job.JobName, inferredSLA, jobSLAStates[job.JobName].EstimatedDuration, bottleneck.Level[job.JobName])
+				if early := state.Evidence.EarlyBreach; early != nil {
+					i.l.Info("early breach projected for running job: job=%v overrun=%v multiplier=%v projected_end=%v inferred_sla=%v reference_time=%v",
+						job.JobName, early.Overrun, early.OverrunMultiplier, early.ProjectedEnd, inferredSLA, referenceTime)
+				}
 			}
 		}
 

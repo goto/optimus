@@ -409,6 +409,7 @@ func getQueryTask(lastNRuns, percentile int) string {
 				WHERE j.job_name = tj.job_name
 					AND t.status = 'success'
 					AND t.end_time IS NOT NULL
+					AND t.end_time < $2
 					AND j.scheduled_at <= $2
 				ORDER BY j.scheduled_at DESC
 				LIMIT %d
@@ -448,6 +449,7 @@ func getQueryStartDelay(lastNRuns, percentile int) string {
 				JOIN task_run t ON t.job_run_id = j.id
 				WHERE j.job_name = tj.job_name
 					AND j.scheduled_at <= $2
+					AND t.start_time < $2
 				GROUP BY j.id, j.scheduled_at
 				ORDER BY j.scheduled_at DESC
 				LIMIT %d

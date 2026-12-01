@@ -208,27 +208,41 @@ func sortRunsByKey(runs map[string]*JobRunSummary) []*JobRunSummary {
 // ClipLineageRunsToReferenceTime walks the lineage and hides any observed run timestamp that
 // falls at or after referenceTime
 func ClipLineageRunsToReferenceTime(lineages map[JobName]*JobLineageSummary, referenceTime time.Time) {
+	clipLineageRuns(lineages, referenceTime, false)
+}
+
+// ClipLineageRunsAsOf is ClipLineageRunsToReferenceTime for callers that must see the lineage
+// exactly as it stood at referenceTime: a run that had already started by then keeps a running
+// status instead of losing it, so its state reads as in flight rather than not scheduled.
+func ClipLineageRunsAsOf(lineages map[JobName]*JobLineageSummary, referenceTime time.Time) {
+	clipLineageRuns(lineages, referenceTime, true)
+}
+
+func clipLineageRuns(lineages map[JobName]*JobLineageSummary, referenceTime time.Time, keepRunning bool) {
 	visited := map[*JobLineageSummary]bool{}
 	for _, lineage := range lineages {
-		clipLineageNode(lineage, referenceTime, visited)
+		clipLineageNode(lineage, referenceTime, keepRunning, visited)
 	}
 }
 
-func clipLineageNode(node *JobLineageSummary, referenceTime time.Time, visited map[*JobLineageSummary]bool) {
+func clipLineageNode(node *JobLineageSummary, referenceTime time.Time, keepRunning bool, visited map[*JobLineageSummary]bool) {
 	if node == nil || visited[node] {
 		return
 	}
 	visited[node] = true
 
 	for _, run := range node.RunsByDownstream {
-		clipJobRunToReferenceTime(run, referenceTime)
+		clipJobRunToReferenceTime(run, referenceTime, keepRunning)
 	}
 	for _, upstream := range node.Upstreams {
-		clipLineageNode(upstream, referenceTime, visited)
+		clipLineageNode(upstream, referenceTime, keepRunning, visited)
 	}
 }
 
-func clipJobRunToReferenceTime(run *JobRunSummary, referenceTime time.Time) {
+// clipJobRunToReferenceTime hides every timestamp at or after referenceTime. The stored status
+// no longer describes the run once something was hidden, so it is reset; with keepRunning, a
+// run that still has a start left is reported as running instead.
+func clipJobRunToReferenceTime(run *JobRunSummary, referenceTime time.Time, keepRunning bool) {
 	if run == nil {
 		return
 	}
@@ -244,8 +258,12 @@ func clipJobRunToReferenceTime(run *JobRunSummary, referenceTime time.Time) {
 		}
 	}
 
-	if clipped {
-		run.JobStatus = ""
+	if !clipped {
+		return
+	}
+	run.JobStatus = ""
+	if keepRunning && (run.JobStartTime != nil || run.WaitStartTime != nil || run.TaskStartTime != nil || run.HookStartTime != nil) {
+		run.JobStatus = StateRunning.String()
 	}
 }
 

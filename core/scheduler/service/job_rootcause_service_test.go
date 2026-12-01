@@ -1494,3 +1494,99 @@ func TestDelayChanged(t *testing.T) {
 func runtimeReasonFor(reason scheduler.SLABreachTier, delay int) scheduler.RootCauseReasonDetail {
 	return scheduler.RootCauseReasonDetail{Reason: reason, Status: scheduler.ReasonStatusActive, InducedDelaySeconds: delay}
 }
+
+// A past reference_time must see the lineage as it stood then: a run recorded as finished
+// after the reference time is still in flight as far as the evaluation is concerned.
+func TestJobRootCauseService_ReferenceTimeIsAsOf(t *testing.T) {
+	ctx := context.Background()
+	projectName := tenant.ProjectName("p_root")
+	tnnt := rcTestTenant()
+
+	base := time.Date(2026, 10, 26, 10, 0, 0, 0, time.UTC)
+	referenceTime := base.Add(3*time.Hour + 30*time.Minute) // 13:30
+	targetScheduledAt := base.Add(2 * time.Hour)            // 12:00, SLA 13:00
+
+	jobWithDetails := &scheduler.JobWithDetails{
+		Name: "job_target",
+		Job:  &scheduler.Job{Tenant: tnnt, Name: "job_target"},
+		Schedule: &scheduler.Schedule{
+			StartDate: base.Add(-48 * time.Hour),
+			Interval:  "0 6,12,18 * * *",
+		},
+		Alerts: []scheduler.Alert{{On: scheduler.EventCategorySLAMiss, Config: map[string]string{"duration": "1h"}}},
+	}
+
+	// the upstream is healthy, so the target is the only breach origin and its own runtime
+	// is what gets measured
+	targetBaseline := 30 * time.Minute
+	upstreamBaseline := 64 * time.Minute
+	evaluate := func(t *testing.T, targetRun *scheduler.JobRunSummary) []*scheduler.SLABreachIncidentWithImpacts {
+		t.Helper()
+
+		upstreamRun := rcMakeRun("job_upstream", base, 1*time.Hour, rcPtr(base), rcPtr(base.Add(64*time.Minute)), "success")
+		upstreamRun.JobEndTime = upstreamRun.TaskEndTime
+		lineage := rcMakeLineage("job_target", tnnt, targetRun, rcMakeLineage("job_upstream", tnnt, upstreamRun))
+
+		detailsGetter := &mockRootCauseDetailsGetter{}
+		detailsGetter.On("GetJobs", ctx, projectName, []string{"job_target"}).Return([]*scheduler.JobWithDetails{jobWithDetails}, nil).Once()
+		lineageFetcher := &mockRootCauseLineageFetcher{}
+		lineageFetcher.On("GetJobLineage", ctx, mock.Anything, 2).
+			Return(map[scheduler.JobName]*scheduler.JobLineageSummary{"job_target": lineage}, nil).Once()
+		estimator := &mockRootCauseDurationEstimator{}
+		estimator.On("GetPercentileDurationByJobNames", ctx, referenceTime, mock.Anything).
+			Return(map[scheduler.JobName]*time.Duration{"job_target": &targetBaseline, "job_upstream": &upstreamBaseline}, nil).Once()
+
+		svc := service.NewJobRootCauseService(
+			log.NewNoop(),
+			config.RootCauseAlertConfig{RuntimeDelayThresholdMinutes: 30, SchedulerDelayMinutesPerDepth: 2.5, ThirdPartyDelayThresholdSeconds: 600},
+			rcPotentialConfig(), detailsGetter, lineageFetcher, estimator, nil, rcScheduleChangeGetter(),
+			&mockIncidentRepository{}, []string{"dex"}, &mockRootCauseNotifier{}, &mockProjectTeamGetter{},
+		)
+		incidents, err := svc.IdentifySLABreachRootCause(ctx, service.RootCauseRequestConfig{
+			ProjectNames:         []tenant.ProjectName{projectName},
+			JobNames:             []scheduler.JobName{"job_target"},
+			ReferenceTime:        referenceTime,
+			ScheduleRangeInHours: 2 * time.Hour,
+		})
+		assert.NoError(t, err)
+		return incidents
+	}
+	inducedSeconds := func(t *testing.T, incidents []*scheduler.SLABreachIncidentWithImpacts) int {
+		t.Helper()
+		if !assert.Len(t, incidents, 1) || !assert.Len(t, incidents[0].Incident.Details.Reasons, 1) {
+			return -1
+		}
+		assert.Equal(t, "job_target", incidents[0].Incident.Key.JobName.String())
+		return incidents[0].Incident.Details.Reasons[0].InducedDelaySeconds
+	}
+
+	t.Run("a target still running at the reference time is measured up to it", func(t *testing.T) {
+		running := rcMakeRun("job_target", targetScheduledAt, 1*time.Hour, rcPtr(targetScheduledAt), nil, "running")
+
+		// 13:30 - 12:00 = 90m observed against a 30m baseline
+		assert.Equal(t, int((60 * time.Minute).Seconds()), inducedSeconds(t, evaluate(t, running)))
+	})
+
+	t.Run("a target recorded as finished after the reference time is measured the same way", func(t *testing.T) {
+		// recorded later: ended at 17:00, five hours of runtime
+		end := base.Add(7 * time.Hour)
+		finishedLater := rcMakeRun("job_target", targetScheduledAt, 1*time.Hour, rcPtr(targetScheduledAt), rcPtr(end), "success")
+		finishedLater.JobEndTime = rcPtr(end)
+
+		incidents := evaluate(t, finishedLater)
+
+		assert.Equal(t, int((60 * time.Minute).Seconds()), inducedSeconds(t, incidents))
+		assert.False(t, incidents[0].Incident.Details.Reasons[0].IsJobFinished)
+	})
+
+	t.Run("a target that finished before the reference time keeps its recorded end", func(t *testing.T) {
+		end := referenceTime.Add(-10 * time.Minute) // 13:20: 80m observed
+		finished := rcMakeRun("job_target", targetScheduledAt, 1*time.Hour, rcPtr(targetScheduledAt), rcPtr(end), "success")
+		finished.JobEndTime = rcPtr(end)
+
+		incidents := evaluate(t, finished)
+
+		assert.Equal(t, int((50 * time.Minute).Seconds()), inducedSeconds(t, incidents))
+		assert.True(t, incidents[0].Incident.Details.Reasons[0].IsJobFinished)
+	})
+}

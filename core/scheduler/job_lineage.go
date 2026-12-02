@@ -205,11 +205,8 @@ func sortRunsByKey(runs map[string]*JobRunSummary) []*JobRunSummary {
 	return out
 }
 
-// ClipLineageRunsToReferenceTime walks the lineage and hides any observed run timestamp that falls at or
-// after referenceTime, so the lineage reads exactly as it stood at that moment. The stored
-// status no longer describes the run once something was hidden, so it is reset; a run that
-// still has a start left is reported as running instead, so its state reads as in flight
-// rather than not scheduled.
+// ClipLineageRunsToReferenceTime walks the lineage and hides any observed run timestamp that
+// falls at or after referenceTime and override the status as of referenceTime.
 func ClipLineageRunsToReferenceTime(lineages map[JobName]*JobLineageSummary, referenceTime time.Time) {
 	visited := map[*JobLineageSummary]bool{}
 	for _, lineage := range lineages {
@@ -232,8 +229,8 @@ func clipLineageNode(node *JobLineageSummary, referenceTime time.Time, visited m
 }
 
 // clipJobRunToReferenceTime hides every timestamp at or after referenceTime. The stored status
-// no longer describes the run once something was hidden, so it is reset; a run that still has
-// a start left is reported as running instead.
+// no longer describes the run once something was hidden, so it is replaced by the status of
+// the stage the run had reached as of referenceTime.
 func clipJobRunToReferenceTime(run *JobRunSummary, referenceTime time.Time) {
 	if run == nil {
 		return
@@ -260,9 +257,19 @@ func clipJobRunToReferenceTime(run *JobRunSummary, referenceTime time.Time) {
 	if !clipped {
 		return
 	}
-	run.JobStatus = ""
-	if run.JobStartTime != nil || run.WaitStartTime != nil || run.TaskStartTime != nil || run.HookStartTime != nil {
-		run.JobStatus = StateRunning.String()
+	run.JobStatus = inFlightJobStatus(run)
+}
+
+func inFlightJobStatus(run *JobRunSummary) string {
+	switch {
+	case run.TaskStartTime != nil || run.HookStartTime != nil:
+		return StateInProgress.String()
+	case run.WaitStartTime != nil:
+		return StateWaitUpstream.String()
+	case run.JobStartTime != nil:
+		return StateRunning.String()
+	default:
+		return ""
 	}
 }
 

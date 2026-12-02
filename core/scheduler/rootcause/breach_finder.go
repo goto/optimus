@@ -32,32 +32,18 @@ type BreachFinding struct {
 	NodeByName map[scheduler.JobName]*scheduler.JobLineageSummary
 }
 
-// maxEarlyBreachProjection bounds the projected overrun so a large multiplier cannot
-// overflow time.Duration.
+// maxEarlyBreachProjection bounds the projected overrun so a large multiplier cannot overflow time.Duration.
 const maxEarlyBreachProjection = 6 * time.Hour
 
-// EarlyBreachConfig tunes the projected-end rule, which flags a running job before its
-// inferred SLA passes. The engine cannot know how much longer a slow job will run, so it
-// assumes the job's overrun (how far past its baseline finish it is now) repeats
-// OverrunMultiplier more times: the job is flagged when now + OverrunMultiplier * overrun
-// lands past its inferred SLA.
-//
-// The zero value disables the rule. With a multiplier of 0 the projected end is "now",
-// so the rule collapses into the plain "now is past the inferred SLA" check anyway.
 type EarlyBreachConfig struct {
 	// OverrunMultiplier is k in "projected end = now + k * overrun"; <= 0 disables the rule.
 	OverrunMultiplier float64
-	// MinOverrun is the overrun a job must exceed before it can be flagged early; the
-	// root-cause service passes the runtime-delay threshold, so an early-flagged job
-	// always satisfies the RUNTIME_DELAY detection that follows.
-	MinOverrun time.Duration
+	MinOverrun        time.Duration
 }
 
-// project returns the job's projection when it is flagged early on its projected end,
-// or nil when the rule does not apply: it is off, the job has no usable baseline, is not
-// running, or its overrun does not exceed MinOverrun. The overrun uses the same clock as
-// the runtime-delay measurement: reference time minus (task start + baseline).
-func (c EarlyBreachConfig) project(run *scheduler.JobRunSummary, baseline time.Duration, referenceTime time.Time) *scheduler.EarlyBreachProjection {
+// getProjection returns the job's projection when it is flagged early on its projected end,
+// or nil when the rule does not apply.
+func (c EarlyBreachConfig) getProjection(run *scheduler.JobRunSummary, baseline time.Duration, referenceTime time.Time) *scheduler.EarlyBreachProjection {
 	if c.OverrunMultiplier <= 0 || baseline <= 0 || run.TaskStartTime == nil || run.GetActualEndTime() != nil {
 		return nil
 	}

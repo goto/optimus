@@ -618,7 +618,7 @@ func (i *Identifier) findBreachStates(
 						RelativeLevel: bottleneck.Level[job.JobName],
 						Status:        scheduler.SLABreachCauseRunningLate,
 					}
-				} else if projection := early.project(jobRun, estimatedDuration, referenceTime); projection != nil && projection.ProjectedEnd.After(inferredSLA) {
+				} else if projection := early.getProjection(jobRun, estimatedDuration, referenceTime); projection != nil && projection.ProjectedEnd.After(inferredSLA) {
 					// condition 1b: the job is still inside its inferred SLA, but its overrun
 					// projects an end past it, so responders get warned while there is time
 					runState = &scheduler.JobState{

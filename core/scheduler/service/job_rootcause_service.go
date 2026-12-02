@@ -56,9 +56,7 @@ type JobRootCauseService struct {
 	teamCache                map[tenant.ProjectName]string
 	lineageBatchSize         int
 	incidentResolutionWindow time.Duration
-	// runtimeDelayThreshold is the overrun a running job must exceed before the
-	// projected-end rule can flag it early; it matches the RUNTIME_DELAY threshold.
-	runtimeDelayThreshold time.Duration
+	runtimeDelayThreshold    time.Duration
 }
 
 // RootCauseBreachNotifier relays one root-cause breach alert; implemented by the

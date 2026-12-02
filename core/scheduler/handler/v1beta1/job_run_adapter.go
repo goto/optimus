@@ -434,8 +434,7 @@ func fromRootCauseRequest(req *pb.IdentifySLABreachRootCauseRequest) (service.Ro
 		referenceTime = req.GetReferenceTime().AsTime().UTC()
 	}
 
-	// 0 (unset) disables the projected-end rule; anything negative or non-finite is a
-	// malformed request rather than a silent "off"
+	// 0 (unset) disables the projected-end rule; anything negative or non-finite is a malformed request
 	overrunMultiplier := float64(req.GetEarlyBreachOverrunMultiplier())
 	if overrunMultiplier < 0 || math.IsNaN(overrunMultiplier) || math.IsInf(overrunMultiplier, 0) {
 		return service.RootCauseRequestConfig{}, fmt.Errorf("early_breach_overrun_multiplier must be a finite number >= 0, got %v", req.GetEarlyBreachOverrunMultiplier())

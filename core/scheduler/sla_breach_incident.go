@@ -132,15 +132,22 @@ type ReasonEvidence struct {
 // job where the breach started (breaching its inferred SLA with no breaching direct
 // upstream). Level counts hops from the target (the target itself is level 0).
 type EvidenceBreachSource struct {
-	Project                  string              `json:"project"`
-	Job                      string              `json:"job"`
-	ScheduledAt              *time.Time          `json:"scheduled_at,omitempty"`
-	Level                    int                 `json:"level"`
-	Status                   string              `json:"status,omitempty"` // RUNNING_LATE | NOT_STARTED
-	InferredSLA              *time.Time          `json:"inferred_sla,omitempty"`
-	LatestSafeStart          *time.Time          `json:"latest_safe_start,omitempty"` // NOT_STARTED only
-	EstimatedDurationSeconds *int                `json:"estimated_duration_seconds,omitempty"`
-	Chain                    []EvidenceChainNode `json:"chain,omitempty"`
+	Project                  string               `json:"project"`
+	Job                      string               `json:"job"`
+	ScheduledAt              *time.Time           `json:"scheduled_at,omitempty"`
+	Level                    int                  `json:"level"`
+	Status                   string               `json:"status,omitempty"` // RUNNING_LATE | NOT_STARTED
+	InferredSLA              *time.Time           `json:"inferred_sla,omitempty"`
+	LatestSafeStart          *time.Time           `json:"latest_safe_start,omitempty"` // NOT_STARTED only
+	EstimatedDurationSeconds *int                 `json:"estimated_duration_seconds,omitempty"`
+	Chain                    []EvidenceChainNode  `json:"chain,omitempty"`
+	EarlyBreach              *EvidenceEarlyBreach `json:"early_breach,omitempty"`
+}
+
+type EvidenceEarlyBreach struct {
+	OverrunMultiplier float64   `json:"overrun_multiplier"`
+	OverrunSeconds    int       `json:"overrun_seconds"`
+	ProjectedEnd      time.Time `json:"projected_end"`
 }
 
 // EvidenceChainNode is one hop of the breach-source→target trace, ordered from the

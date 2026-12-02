@@ -1142,6 +1142,11 @@
         },
         "damperFactor": {
           "$ref": "#/definitions/v1beta1DamperFactor"
+        },
+        "earlyBreachOverrunMultiplier": {
+          "type": "number",
+          "format": "float",
+          "description": "Early breach (projected end) rule. A running job that is late against its baseline is\nflagged early when now + early_breach_overrun_multiplier * overrun passes its inferred\nSLA, where overrun is how far past its baseline finish the job currently is.\n0 (default) disables the rule: a running job is flagged only once now passes its inferred SLA."
         }
       }
     },

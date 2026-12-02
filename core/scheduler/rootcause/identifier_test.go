@@ -577,7 +577,7 @@ func TestIdentifier_SameJobReachedAtTwoRuns(t *testing.T) {
 	}
 	identifier := rootcause.NewIdentifier(log.NewNoop(), fakeScheduledChangeGetter{}, nil, []string{"dex"}, rootcause.IdentifierConfig{})
 
-	finding := identifier.FindInferredBreaches(context.Background(), nodeT, jobDurations, nil, &targetSLA, nil, damper, referenceTime)
+	finding := identifier.FindInferredBreaches(context.Background(), nodeT, jobDurations, nil, &targetSLA, nil, damper, referenceTime, rootcause.EarlyBreachConfig{})
 
 	state, ok := finding.BreachStates["job-a"]
 	assert.True(t, ok, "job-A must be flagged breaching via its A@15 run, got: %+v", finding.BreachStates)

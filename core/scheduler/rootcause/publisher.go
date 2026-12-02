@@ -8,6 +8,9 @@ import (
 	"github.com/goto/optimus/core/tenant"
 )
 
+// DefaultRuntimeDelayThreshold is the runtime-delay threshold used when none is configured.
+const DefaultRuntimeDelayThreshold = 30 * time.Minute
+
 type PublisherConfig struct {
 	RuntimeDelayThreshold    time.Duration
 	SchedulerDelayPerDepth   time.Duration
@@ -20,7 +23,7 @@ type PublisherConfig struct {
 
 func (c PublisherConfig) withDefaults() PublisherConfig {
 	if c.RuntimeDelayThreshold <= 0 {
-		c.RuntimeDelayThreshold = 30 * time.Minute
+		c.RuntimeDelayThreshold = DefaultRuntimeDelayThreshold
 	}
 	if c.SchedulerDelayPerDepth <= 0 {
 		c.SchedulerDelayPerDepth = 150 * time.Second // 2.5 minutes
@@ -150,6 +153,13 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 		}
 		if state.EstimatedDuration != nil {
 			source.EstimatedDurationSeconds = scheduler.IntPtr(int(state.EstimatedDuration.Seconds()))
+		}
+		if early := state.Evidence.EarlyBreach; early != nil {
+			source.EarlyBreach = &scheduler.EvidenceEarlyBreach{
+				OverrunMultiplier: early.OverrunMultiplier,
+				OverrunSeconds:    int(early.Overrun.Seconds()),
+				ProjectedEnd:      early.ProjectedEnd.UTC(),
+			}
 		}
 		if i < len(finding.OriginPaths) && finding.OriginPaths[i] != nil {
 			source.Chain = chainEvidence(finding, finding.OriginPaths[i])

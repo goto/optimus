@@ -32,9 +32,38 @@ type BreachFinding struct {
 	NodeByName map[scheduler.JobName]*scheduler.JobLineageSummary
 }
 
+// maxEarlyBreachProjection bounds the projected overrun so a large multiplier cannot overflow time.Duration.
+const maxEarlyBreachProjection = 6 * time.Hour
+
+type EarlyBreachConfig struct {
+	// OverrunMultiplier is k in "projected end = now + k * overrun"; <= 0 disables the rule.
+	OverrunMultiplier float64
+	MinOverrun        time.Duration
+}
+
+// getProjection returns the job's projection when it is flagged early on its projected end,
+// or nil when the rule does not apply.
+func (c EarlyBreachConfig) getProjection(run *scheduler.JobRunSummary, baseline time.Duration, referenceTime time.Time) *scheduler.EarlyBreachProjection {
+	if c.OverrunMultiplier <= 0 || baseline <= 0 || run.TaskStartTime == nil || run.GetActualEndTime() != nil {
+		return nil
+	}
+	overrun := referenceTime.Sub(run.TaskStartTime.Add(baseline))
+	if overrun <= c.MinOverrun {
+		return nil
+	}
+	projected := time.Duration(min(c.OverrunMultiplier*float64(overrun), float64(maxEarlyBreachProjection)))
+	return &scheduler.EarlyBreachProjection{
+		OverrunMultiplier: c.OverrunMultiplier,
+		Overrun:           overrun,
+		ProjectedEnd:      referenceTime.Add(projected),
+	}
+}
+
 // FindInferredBreaches computes the inferred SLAs for a target's lineage, flags every
 // breaching job and derives the breach origins. It does not classify reasons; the caller
 // decides what to do with the origins. An empty Origins slice means nothing is breaching.
+// The early config adds the projected-end rule for running jobs; its zero value keeps the
+// plain inferred-SLA behavior.
 func (i *Identifier) FindInferredBreaches(
 	ctx context.Context,
 	jobTarget *scheduler.JobLineageSummary,
@@ -44,6 +73,7 @@ func (i *Identifier) FindInferredBreaches(
 	skipJobNames map[scheduler.JobName]bool,
 	damperFactor scheduler.DamperFactor,
 	referenceTime time.Time,
+	early EarlyBreachConfig,
 ) *BreachFinding {
 	finding := &BreachFinding{
 		InferredSLAs: map[scheduler.JobName]*time.Time{},
@@ -70,7 +100,7 @@ func (i *Identifier) FindInferredBreaches(
 
 	inferredSLAs, bottleneck := i.CalculateInferredSLAs(jobTarget, jobDurations, targetedSLA, damperFactor)
 	slaStates := populateJobSLAStates(jobDurations, startOffsets, inferredSLAs)
-	breachStates, nodeByName := i.findBreachStates(ctx, jobTarget, slaStates, bottleneck, skipJobNames, referenceTime)
+	breachStates, nodeByName := i.findBreachStates(ctx, jobTarget, slaStates, bottleneck, skipJobNames, referenceTime, early)
 	origins, originPaths := breachOrigins(jobTarget.JobName, bottleneck, slaStates, breachStates, nodeByName)
 
 	finding.InferredSLAs = inferredSLAs

@@ -206,6 +206,14 @@ type RootCauseEvidence struct {
 	// InducedDelay is how much this cause overran its baseline (historical duration,
 	// latest safe start, or third-party wait after delay_start_hour). Used to pick the max-delay cause.
 	InducedDelay time.Duration
+	EarlyBreach  *EarlyBreachProjection
+}
+
+// EarlyBreachProjection records why a running job was flagged early.
+type EarlyBreachProjection struct {
+	OverrunMultiplier float64
+	Overrun           time.Duration
+	ProjectedEnd      time.Time
 }
 
 type JobState struct {

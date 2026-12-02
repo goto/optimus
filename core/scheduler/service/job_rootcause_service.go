@@ -210,6 +210,9 @@ func (s *JobRootCauseService) evaluateBatch(ctx context.Context, jobSchedules ma
 	if err != nil {
 		return nil, err
 	}
+	// the run state comes from the database as it is now; hide everything that happened at or
+	// after the reference time so a past reference time sees the lineage as it stood then
+	scheduler.ClipLineageRunsToReferenceTime(jobsWithLineageMap, reqConfig.ReferenceTime)
 
 	uniqueJobNames := collectJobNames(jobsWithLineageMap)
 	// one estimator fetch serves both the inferred-SLA calculation and the induced-delay

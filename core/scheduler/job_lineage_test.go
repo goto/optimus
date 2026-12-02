@@ -1165,7 +1165,7 @@ func TestJobRunSummary_GetState(t *testing.T) {
 	})
 }
 
-func TestClipLineageRunsToReferenceTime(t *testing.T) {
+func TestClipLineageRunsToReferenceTime_FieldHandling(t *testing.T) {
 	referenceTime := time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC)
 	before := referenceTime.Add(-1 * time.Hour)
 	after := referenceTime.Add(1 * time.Hour)
@@ -1205,7 +1205,8 @@ func TestClipLineageRunsToReferenceTime(t *testing.T) {
 		assert.Nil(t, run.TaskEndTime, "field exactly at referenceTime must be clipped")
 		assert.Equal(t, &before, run.HookStartTime)
 		assert.Nil(t, run.HookEndTime)
-		assert.Empty(t, run.JobStatus, "JobStatus must be reset since something was clipped")
+		assert.Equal(t, scheduler.StateInProgress.String(), run.JobStatus,
+			"the task and hook had started before the reference time, so the run is in progress as of it")
 	})
 
 	t.Run("does not touch JobStatus when nothing was clipped", func(t *testing.T) {
@@ -1460,5 +1461,133 @@ func TestJobLineageSummary_SameJobAtTwoRuns(t *testing.T) {
 			assert.Equal(t, runA20, node.RunsByDownstream[scheduler.NewJobRunKey("job-b", day(21))])
 			assert.Len(t, node.DistinctRuns(), 2)
 		})
+	})
+}
+
+func TestClipLineageRunsToReferenceTime(t *testing.T) {
+	scheduledAt := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	referenceTime := scheduledAt.Add(time.Hour)
+	before := referenceTime.Add(-30 * time.Minute)
+	after := referenceTime.Add(10 * time.Minute)
+
+	lineageOf := func(run *scheduler.JobRunSummary) map[scheduler.JobName]*scheduler.JobLineageSummary {
+		node := &scheduler.JobLineageSummary{JobName: "job-A"}
+		node.AddRun(scheduler.NewJobRunKey("job-A", run.ScheduledAt), run)
+		return map[scheduler.JobName]*scheduler.JobLineageSummary{"job-A": node}
+	}
+
+	t.Run("a run that ends after the reference time reads as running", func(t *testing.T) {
+		run := &scheduler.JobRunSummary{
+			JobName: "job-A", ScheduledAt: scheduledAt, JobStatus: "success",
+			JobStartTime: &before, TaskStartTime: &before, TaskEndTime: &after, JobEndTime: &after,
+		}
+
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
+
+		assert.Nil(t, run.TaskEndTime)
+		assert.Nil(t, run.JobEndTime)
+		assert.Equal(t, scheduler.StateInProgress.String(), run.JobStatus)
+		assert.Equal(t, scheduler.StateRunning, run.GetState())
+		assert.False(t, run.IsFinished())
+	})
+
+	// the clipped status is the one optimus itself holds at each stage, whatever the run
+	// ended up as: a sensor start sets wait_upstream, a task or hook start sets in_progress,
+	// and a run with only its own start is still at the initial running.
+	t.Run("a clipped run is given the status of the stage it had reached", func(t *testing.T) {
+		for _, finalStatus := range []string{"success", "failed"} {
+			testCases := []struct {
+				name         string
+				run          scheduler.JobRunSummary
+				wantStatus   string
+				wantState    scheduler.State
+				wantFinished bool
+			}{
+				{
+					name:       "only the run itself had started",
+					run:        scheduler.JobRunSummary{JobStartTime: &before, WaitStartTime: &after, TaskStartTime: &after},
+					wantStatus: scheduler.StateRunning.String(), wantState: scheduler.StateNotScheduled,
+				},
+				{
+					name:       "its sensor was waiting",
+					run:        scheduler.JobRunSummary{JobStartTime: &before, WaitStartTime: &before, WaitEndTime: &after, TaskStartTime: &after},
+					wantStatus: scheduler.StateWaitUpstream.String(), wantState: scheduler.StateWaitUpstream,
+				},
+				{
+					name:       "its sensor was done and the task not started",
+					run:        scheduler.JobRunSummary{JobStartTime: &before, WaitStartTime: &before, WaitEndTime: &before, TaskStartTime: &after},
+					wantStatus: scheduler.StateWaitUpstream.String(), wantState: scheduler.StateWaitUpstream,
+				},
+				{
+					name:       "its task was executing",
+					run:        scheduler.JobRunSummary{JobStartTime: &before, WaitStartTime: &before, WaitEndTime: &before, TaskStartTime: &before, TaskEndTime: &after},
+					wantStatus: scheduler.StateInProgress.String(), wantState: scheduler.StateRunning,
+				},
+				{
+					name:       "its hook was executing",
+					run:        scheduler.JobRunSummary{JobStartTime: &before, TaskStartTime: &before, TaskEndTime: &before, HookStartTime: &before, HookEndTime: &after},
+					wantStatus: scheduler.StateInProgress.String(), wantState: scheduler.StateRunning,
+				},
+			}
+			for _, tc := range testCases {
+				run := tc.run
+				run.JobName, run.ScheduledAt, run.JobStatus = "job-A", scheduledAt, finalStatus
+				run.JobEndTime = &after
+
+				scheduler.ClipLineageRunsToReferenceTime(lineageOf(&run), referenceTime)
+
+				assert.Equal(t, tc.wantStatus, run.JobStatus, "%s (recorded %s)", tc.name, finalStatus)
+				assert.Equal(t, tc.wantState, run.GetState(), "%s (recorded %s)", tc.name, finalStatus)
+				assert.Equal(t, tc.wantFinished, run.IsFinished(), "%s (recorded %s)", tc.name, finalStatus)
+			}
+		}
+	})
+
+	t.Run("a run that waits on its sensor reads as waiting for upstream", func(t *testing.T) {
+		run := &scheduler.JobRunSummary{
+			JobName: "job-A", ScheduledAt: scheduledAt, JobStatus: "success",
+			WaitStartTime: &before, WaitEndTime: &after, TaskStartTime: &after, TaskEndTime: &after,
+		}
+
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
+
+		assert.Equal(t, scheduler.StateWaitUpstream, run.GetState())
+	})
+
+	t.Run("a run that had not started reads as not scheduled", func(t *testing.T) {
+		run := &scheduler.JobRunSummary{
+			JobName: "job-A", ScheduledAt: scheduledAt, JobStatus: "success",
+			JobStartTime: &after, TaskStartTime: &after, TaskEndTime: &after,
+		}
+
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
+
+		assert.Empty(t, run.JobStatus)
+		assert.Equal(t, scheduler.StateNotScheduled, run.GetState())
+	})
+
+	t.Run("a run that finished before the reference time is left alone", func(t *testing.T) {
+		run := &scheduler.JobRunSummary{
+			JobName: "job-A", ScheduledAt: scheduledAt, JobStatus: "success",
+			TaskStartTime: &before, TaskEndTime: &before, JobEndTime: &before,
+		}
+
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
+
+		assert.Equal(t, "success", run.JobStatus)
+		assert.Equal(t, &before, run.TaskEndTime)
+		assert.True(t, run.IsFinished())
+	})
+
+	t.Run("a run recorded as finished but starting after the reference time reads as not scheduled", func(t *testing.T) {
+		run := &scheduler.JobRunSummary{
+			JobName: "job-A", ScheduledAt: scheduledAt, JobStatus: "success",
+			TaskStartTime: &after, TaskEndTime: &after, JobEndTime: &after,
+		}
+
+		scheduler.ClipLineageRunsToReferenceTime(lineageOf(run), referenceTime)
+
+		assert.Empty(t, run.JobStatus)
+		assert.Equal(t, scheduler.StateNotScheduled, run.GetState())
 	})
 }

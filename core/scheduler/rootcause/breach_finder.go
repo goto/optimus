@@ -62,8 +62,8 @@ func (i *Identifier) FindInferredBreaches(
 	// the target finished before its SLA: there is no breach to find
 	if targetRun := jobTarget.TargetRun(); targetRun != nil {
 		if endTime := targetRun.GetActualEndTime(); endTime != nil && !endTime.After(*targetedSLA) {
-			i.l.Info("target job finished before SLA, skipping breach detection",
-				"job", jobTarget.JobName, "end_time", endTime, "sla", targetedSLA)
+			i.l.Info("target job finished before SLA, skipping breach detection: job=%v end_time=%v sla=%v",
+				jobTarget.JobName, endTime, targetedSLA)
 			return finding
 		}
 	}

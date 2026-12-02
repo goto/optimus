@@ -962,7 +962,7 @@ func (s *JobRunService) updateJobRunSLA(ctx context.Context, event *scheduler.Ev
 	event.SLAObjectList, slaBreachedJobRunScheduleTimes = s.filterSLAObjects(ctx, event)
 	err := s.repo.UpdateSLA(ctx, event.JobName, event.Tenant.ProjectName(), slaBreachedJobRunScheduleTimes)
 	if err != nil {
-		s.l.Error("error updating job run sla status", err)
+		s.l.Error("error updating job run sla status: %v", err)
 		return err
 	}
 	return nil

@@ -177,7 +177,7 @@ func (w *ReplayWorker) startExecutionLoop(ctx context.Context, replayID uuid.UUI
 		if executionLoopCount == 1 {
 			err := w.replayRepo.UpdateReplayStatus(ctx, replayID, scheduler.ReplayStateInProgress, "started handling replay request")
 			if err != nil {
-				w.logger.Error("[ReplayID: %s] unable to set replay state in progress", replayID, err)
+				w.logger.Error("[ReplayID: %s] unable to set replay state in progress: %v", replayID, err)
 				return err
 			}
 		} else {

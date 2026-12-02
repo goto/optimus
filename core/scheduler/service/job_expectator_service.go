@@ -110,7 +110,7 @@ func (s *JobExpectatorService) GenerateExpectedFinishTimes(ctx context.Context, 
 			s.l.Warn(fmt.Sprintf("no lineage found for job [%s], cannot calculate expected finish time", jobSchedule.JobName))
 			continue
 		}
-		s.l.Debug("calculating expected finish time for job", "job", jobSchedule.JobName, "scheduled_at", jobSchedule.ScheduledAt)
+		s.l.Debug("calculating expected finish time for job: job=%v scheduled_at=%v", jobSchedule.JobName, jobSchedule.ScheduledAt)
 		err := s.PopulateExpectedFinishTime(scheduler.NewJobRunKey(jobSchedule.JobName, jobSchedule.ScheduledAt), jobsWithLineageMap[jobSchedule.JobName], jobRunExpectedFinishTimeDetail, jobDurationsEstimation, referenceTime)
 		if err != nil {
 			s.l.Error(fmt.Sprintf("failed to populate expected finish time for job [%s]: %s", jobSchedule.JobName, err.Error()))

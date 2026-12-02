@@ -127,12 +127,12 @@ func (s *JobRootCauseService) IdentifySLABreachRootCause(ctx context.Context, re
 
 	for _, projectName := range reqConfig.ProjectNames {
 		if excluded[projectName] {
-			s.l.Info("project excluded from root-cause evaluation, skipping", "project", projectName.String())
+			s.l.Info("project excluded from root-cause evaluation, skipping: project=%v", projectName.String())
 			continue
 		}
 		detections, err := s.evaluateProject(ctx, projectName, reqConfig)
 		if err != nil {
-			s.l.Error("failed to evaluate project for root causes, skipping", "project", projectName.String(), "error", err)
+			s.l.Error("failed to evaluate project for root causes, skipping: project=%v error=%v", projectName.String(), err)
 			me.Append(err)
 			continue
 		}
@@ -140,7 +140,7 @@ func (s *JobRootCauseService) IdentifySLABreachRootCause(ctx context.Context, re
 	}
 
 	incidents := scheduler.GroupDetections(allDetections)
-	s.l.Info("root-cause evaluation produced incidents", "detections", len(allDetections), "incidents", len(incidents))
+	s.l.Info("root-cause evaluation produced incidents: detections=%v incidents=%v", len(allDetections), len(incidents))
 
 	s.recordEvaluation(me.ToErr() != nil, len(incidents))
 	for _, detection := range allDetections {
@@ -161,13 +161,13 @@ func (s *JobRootCauseService) evaluateProject(ctx context.Context, projectName t
 		return nil, err
 	}
 	if len(jobsWithDetails) == 0 {
-		s.l.Warn("no jobs found for root-cause evaluation, skipping", "project", projectName.String())
+		s.l.Warn("no jobs found for root-cause evaluation, skipping: project=%v", projectName.String())
 		return nil, nil
 	}
 
 	jobSchedules := getJobSchedules(s.l, jobsWithDetails, reqConfig.ScheduleRangeInHours, reqConfig.ReferenceTime)
 	if len(jobSchedules) == 0 {
-		s.l.Warn("no job schedules found in the schedule range, skipping root-cause evaluation", "project", projectName.String())
+		s.l.Warn("no job schedules found in the schedule range, skipping root-cause evaluation: project=%v", projectName.String())
 		return nil, nil
 	}
 
@@ -180,7 +180,7 @@ func (s *JobRootCauseService) evaluateProject(ctx context.Context, projectName t
 	// one SLA deadline per target, resolved once for the whole project
 	targetedSLA := getTargetedSLA(s.l, jobsWithDetails, jobSchedules)
 	if len(targetedSLA) == 0 {
-		s.l.Warn("no targeted SLA found in the schedule range, skipping root-cause evaluation", "project", projectName.String())
+		s.l.Warn("no targeted SLA found in the schedule range, skipping root-cause evaluation: project=%v", projectName.String())
 		return nil, nil
 	}
 
@@ -194,8 +194,8 @@ func (s *JobRootCauseService) evaluateProject(ctx context.Context, projectName t
 		batchDetections, err := s.evaluateBatch(ctx, batch, targetedSLA, reqConfig)
 		if err != nil {
 			// one oversized or broken batch should not stop the remaining batches
-			s.l.Error("failed to evaluate lineage batch for root causes, skipping",
-				"project", projectName.String(), "targets", batchEnd-batchStart, "error", err)
+			s.l.Error("failed to evaluate lineage batch for root causes, skipping: project=%v targets=%v error=%v",
+				projectName.String(), batchEnd-batchStart, err)
 			continue
 		}
 		detections = append(detections, batchDetections...)
@@ -229,7 +229,7 @@ func (s *JobRootCauseService) evaluateBatch(ctx context.Context, jobSchedules ma
 		startOffsets, err = s.startDelayEstimator.GetPercentileStartDelayByJobNames(ctx, uniqueJobNames, reqConfig.ReferenceTime,
 			s.potentialConfig.HistoricalStartConfig.LastNRuns, s.potentialConfig.HistoricalStartConfig.Percentile)
 		if err != nil {
-			s.l.Error("failed to get historical start offsets, falling back to deadline-driven safe start", "error", err)
+			s.l.Error("failed to get historical start offsets, falling back to deadline-driven safe start: error=%v", err)
 			startOffsets = map[scheduler.JobName]*time.Duration{}
 		}
 	}
@@ -302,20 +302,20 @@ func (s *JobRootCauseService) persistIncidents(ctx context.Context, reqConfig Ro
 			// first write of this incident: nothing to resolve yet
 			previous = nil
 		default:
-			s.l.Error("failed to read previous incident state, recording without resolution flip",
-				"project", incident.Incident.Key.ProjectName.String(),
-				"job", incident.Incident.Key.JobName.String(),
-				"error", err)
+			s.l.Error("failed to read previous incident state, recording without resolution flip: project=%v job=%v error=%v",
+				incident.Incident.Key.ProjectName.String(),
+				incident.Incident.Key.JobName.String(),
+				err)
 			previous = nil
 		}
 		previousByKey[incident.Incident.Key] = previous
 
 		merged := scheduler.MergeResolvedReasons(incident.Incident, previous)
 		if err := s.incidentRepo.UpsertIncident(ctx, merged, incident.Impacts); err != nil {
-			s.l.Error("failed to persist SLA breach incident",
-				"project", incident.Incident.Key.ProjectName.String(),
-				"job", incident.Incident.Key.JobName.String(),
-				"error", err)
+			s.l.Error("failed to persist SLA breach incident: project=%v job=%v error=%v",
+				incident.Incident.Key.ProjectName.String(),
+				incident.Incident.Key.JobName.String(),
+				err)
 			continue
 		}
 		s.logDelayChanges(previous, merged)
@@ -336,23 +336,24 @@ func (s *JobRootCauseService) logDelayChanges(previous, merged *scheduler.SLABre
 		if !delayChanged(previous, reason) {
 			continue
 		}
-		attrs := []any{
-			"project", merged.Key.ProjectName.String(),
-			"job", merged.Key.JobName.String(),
-			"scheduled_at", merged.Key.ScheduledAt.UTC().Format(time.RFC3339),
-			"reason", string(reason.Reason),
-			"induced_delay_seconds", reason.InducedDelaySeconds,
-			"previous_induced_delay_seconds", previousDelayOf(previous, reason.Reason),
-			"is_job_finished", reason.IsJobFinished,
-			"delay_scope", reason.DelayScope,
-		}
+		referenceTime, evidence := "", ""
 		if reason.Evidence != nil {
-			attrs = append(attrs, "reference_time", reason.Evidence.ReferenceTime.UTC().Format(time.RFC3339))
+			referenceTime = reason.Evidence.ReferenceTime.UTC().Format(time.RFC3339)
 			if raw, err := json.Marshal(reason.Evidence); err == nil {
-				attrs = append(attrs, "evidence", string(raw))
+				evidence = string(raw)
 			}
 		}
-		s.l.Info("root-cause delay recorded", attrs...)
+		s.l.Info("root-cause delay recorded: project=%s job=%s scheduled_at=%s reason=%s induced_delay_seconds=%d previous_induced_delay_seconds=%d is_job_finished=%t delay_scope=%s reference_time=%s evidence=%s",
+			merged.Key.ProjectName.String(),
+			merged.Key.JobName.String(),
+			merged.Key.ScheduledAt.UTC().Format(time.RFC3339),
+			string(reason.Reason),
+			reason.InducedDelaySeconds,
+			previousDelayOf(previous, reason.Reason),
+			reason.IsJobFinished,
+			reason.DelayScope,
+			referenceTime,
+			evidence)
 	}
 }
 
@@ -401,7 +402,7 @@ func previousDelayOf(previous *scheduler.SLABreachIncident, reason scheduler.SLA
 func (s *JobRootCauseService) resolveUntouchedIncidents(ctx context.Context, reqConfig RootCauseRequestConfig, freshKeys map[scheduler.SLABreachIncidentKey]bool) {
 	tracked, err := s.incidentRepo.GetActiveIncidents(ctx, reqConfig.ReferenceTime.Add(-s.incidentResolutionWindow))
 	if err != nil {
-		s.l.Error("failed to scan active incidents for resolution, deferring their flip to a later tick", "error", err)
+		s.l.Error("failed to scan active incidents for resolution, deferring their flip to a later tick: error=%v", err)
 		return
 	}
 
@@ -421,15 +422,15 @@ func (s *JobRootCauseService) resolveUntouchedIncidents(ctx context.Context, req
 		merged := scheduler.MergeResolvedReasons(emptyObservation, trackedIncident.Incident)
 
 		if err := s.incidentRepo.UpsertIncident(ctx, merged, nil); err != nil {
-			s.l.Error("failed to persist resolved SLA breach incident",
-				"project", merged.Key.ProjectName.String(),
-				"job", merged.Key.JobName.String(),
-				"error", err)
+			s.l.Error("failed to persist resolved SLA breach incident: project=%v job=%v error=%v",
+				merged.Key.ProjectName.String(),
+				merged.Key.JobName.String(),
+				err)
 			continue
 		}
-		s.l.Info("root-cause incident fully resolved, no longer observed in any lineage",
-			"project", merged.Key.ProjectName.String(),
-			"job", merged.Key.JobName.String())
+		s.l.Info("root-cause incident fully resolved, no longer observed in any lineage: project=%v job=%v",
+			merged.Key.ProjectName.String(),
+			merged.Key.JobName.String())
 	}
 }
 
@@ -447,11 +448,11 @@ func (s *JobRootCauseService) sendRootCauseAlerts(ctx context.Context, incidents
 		for _, reason := range incident.Incident.ActiveReasons() {
 			if s.suppressAlert(reason) {
 				rootCauseAlertsSuppressedTotal.WithLabelValues(string(reason.Reason)).Inc()
-				s.l.Info("root-cause alert suppressed by configuration, incident still recorded",
-					"reason", string(reason.Reason),
-					"project", incident.Incident.Key.ProjectName.String(),
-					"job", incident.Incident.Key.JobName.String(),
-					"induced_delay_seconds", reason.InducedDelaySeconds)
+				s.l.Info("root-cause alert suppressed by configuration, incident still recorded: reason=%v project=%v job=%v induced_delay_seconds=%v",
+					string(reason.Reason),
+					incident.Incident.Key.ProjectName.String(),
+					incident.Incident.Key.JobName.String(),
+					reason.InducedDelaySeconds)
 				continue
 			}
 			// a delay-measuring reason whose offending run has finished gets exactly one
@@ -460,18 +461,18 @@ func (s *JobRootCauseService) sendRootCauseAlerts(ctx context.Context, incidents
 			if isDelayMeasuredReason(reason.Reason) && reason.IsJobFinished {
 				if previousReason, hadPrevious := previousReasonOf(previousByKey, incident.Incident.Key, reason.Reason); hadPrevious && previousReason.IsJobFinished {
 					rootCauseAlertsSuppressedTotal.WithLabelValues(string(reason.Reason)).Inc()
-					s.l.Debug("root-cause alert suppressed: the finished cause was already notified",
-						"reason", string(reason.Reason),
-						"project", incident.Incident.Key.ProjectName.String(),
-						"job", incident.Incident.Key.JobName.String())
+					s.l.Debug("root-cause alert suppressed: the finished cause was already notified: reason=%v project=%v job=%v",
+						string(reason.Reason),
+						incident.Incident.Key.ProjectName.String(),
+						incident.Incident.Key.JobName.String())
 					continue
 				}
 			}
 			team := s.routeTeam(ctx, incident.Incident.Key.ProjectName, reason.Reason)
 			if team == "" {
-				s.l.Debug("no routing team for root-cause reason, skipping alert",
-					"reason", string(reason.Reason),
-					"project", incident.Incident.Key.ProjectName.String())
+				s.l.Debug("no routing team for root-cause reason, skipping alert: reason=%v project=%v",
+					string(reason.Reason),
+					incident.Incident.Key.ProjectName.String())
 				continue
 			}
 			s.rootCauseNotifier.SendRootCauseBreach(func() *scheduler.RootCauseBreachAlert {
@@ -541,9 +542,9 @@ func (s *JobRootCauseService) projectOwnerTeam(ctx context.Context, projectName 
 	team := ""
 	project, err := s.projectTeamGetter.Get(ctx, projectName)
 	if err != nil {
-		s.l.Error("failed to get project for root-cause routing", "project", projectName.String(), "error", err)
+		s.l.Error("failed to get project for root-cause routing: project=%v error=%v", projectName.String(), err)
 	} else if configured, err := project.GetConfig(tenant.ProjectAlertManagerTeam); err != nil || configured == "" {
-		s.l.Warn("no alertmanager team configured for project, skipping root-cause alert", "project", projectName.String())
+		s.l.Warn("no alertmanager team configured for project, skipping root-cause alert: project=%v", projectName.String())
 	} else {
 		team = configured
 	}

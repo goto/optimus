@@ -363,6 +363,10 @@ func (p *Publisher) tierWaitingUpstream(walk *scheduler.LineageWalkResult, findi
 		if !isStuckState(node) {
 			continue
 		}
+		// a run scheduled after the reference time has not been created yet; that is not a stall.
+		if node.JobRunSummary.ScheduledAt.After(referenceTime) {
+			continue
+		}
 		if p.hasPendingThirdPartySensor(node) {
 			continue
 		}
@@ -397,6 +401,7 @@ func (p *Publisher) tierWaitingUpstream(walk *scheduler.LineageWalkResult, findi
 // doubles as the reason's induced delay.
 func waitingUpstreamEvidence(walk *scheduler.LineageWalkResult, node *scheduler.JobExecutionSummary, finding *BreachFinding, referenceTime time.Time) (*scheduler.ReasonEvidence, int) {
 	section := &scheduler.WaitingUpstreamEvidence{NodeState: string(node.State)}
+	run := node.JobRunSummary
 	overdueSeconds := 0
 	if state := finding.BreachStates[node.JobName]; state != nil {
 		if state.InferredSLA != nil {
@@ -408,7 +413,13 @@ func waitingUpstreamEvidence(walk *scheduler.LineageWalkResult, node *scheduler.
 		if state.InferredSLA != nil && state.EstimatedDuration != nil {
 			safeStart := state.InferredSLA.Add(-*state.EstimatedDuration)
 			section.LatestSafeStart = scheduler.TimePtr(safeStart)
-			overdueSeconds = int(referenceTime.Sub(safeStart).Seconds())
+			// the delay cannot include time before the run was even due: measure from the
+			// later of the safe start and the run's own schedule
+			overdueFrom := safeStart
+			if run.ScheduledAt.After(overdueFrom) {
+				overdueFrom = run.ScheduledAt
+			}
+			overdueSeconds = int(referenceTime.Sub(overdueFrom).Seconds())
 			if overdueSeconds < 0 {
 				overdueSeconds = 0
 			}

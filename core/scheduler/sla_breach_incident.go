@@ -247,7 +247,7 @@ type ThirdPartyEvidence struct {
 }
 
 // WaitingUpstreamEvidence backs the waiting-upstream reason: the facts behind a
-// stuck node. Its induced delay is the node's own overdue time past LatestSafeStart.
+// stuck node. Its induced delay is the node's own overdue time past max(LatestSafeStart, the run's scheduled_at)
 type WaitingUpstreamEvidence struct {
 	// NodeState is the stuck node's own state: waiting on its upstream, or an
 	// expected run that was never created.

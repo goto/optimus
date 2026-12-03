@@ -1068,6 +1068,113 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		})
 		assert.Empty(t, detectionsByReason(detections, scheduler.TierWaitingUpstream))
 	})
+
+	t.Run("a not-yet-due run is not detected even when flagged NOT_STARTED", func(t *testing.T) {
+		// the run is scheduled after the reference time and has no run data at all; the
+		// inferred-SLA analysis still flags it NOT_STARTED because its inferred SLA (the
+		// target's SLA minus the chain) sits before the run's own schedule — that flag
+		// must not produce a WAITING_UPSTREAM incident
+		futureScheduled := referenceTime.Add(time.Hour)
+		target := buildTargetWithB1(func(b1Run *scheduler.JobRunSummary) {
+			b1Run.ScheduledAt = futureScheduled
+		})
+		finding := permissiveFinding(target)
+		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
+			"job_b1": {
+				JobName: "job_b1",
+				JobSLAState: scheduler.JobSLAState{
+					// inferred SLA 12:00, safe start 11:30 — both before the reference time
+					InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
+					EstimatedDuration: durPtr(30 * time.Minute),
+				},
+				Status: scheduler.SLABreachCauseNotStarted,
+				JobRun: scheduler.JobRunSummary{JobName: "job_b1", ScheduledAt: futureScheduled},
+			},
+		}
+		detections := publisher.Evaluate(rootcause.TargetEvaluation{
+			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
+			Finding: finding,
+		})
+		assert.Empty(t, detectionsByReason(detections, scheduler.TierWaitingUpstream))
+	})
+
+	t.Run("delay is measured from scheduled_at when the safe start precedes it", func(t *testing.T) {
+		// the run became due 10 minutes before the reference time, but its safe start was
+		// 3 hours earlier: the overdue time counts only from the schedule, while the
+		// evidence still reports the raw safe start
+		dueAt := referenceTime.Add(-10 * time.Minute)
+		target := buildTargetWithB1(func(b1Run *scheduler.JobRunSummary) {
+			b1Run.ScheduledAt = dueAt
+		})
+		finding := permissiveFinding(target)
+		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
+			"job_b1": {
+				JobName: "job_b1",
+				JobSLAState: scheduler.JobSLAState{
+					InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
+					EstimatedDuration: durPtr(30 * time.Minute),
+				},
+				Status: scheduler.SLABreachCauseNotStarted,
+				JobRun: scheduler.JobRunSummary{JobName: "job_b1", ScheduledAt: dueAt},
+			},
+		}
+		detections := publisher.Evaluate(rootcause.TargetEvaluation{
+			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
+			Finding: finding,
+		})
+		matched := detectionsByReason(detections, scheduler.TierWaitingUpstream)
+		assert.Len(t, matched, 1)
+		assert.Equal(t, int(10*time.Minute/time.Second), matched[0].Reason.InducedDelaySeconds)
+		waiting := matched[0].Reason.Evidence.WaitingUpstream
+		assert.NotNil(t, waiting)
+		assert.Equal(t, testBaseTime.Add(90*time.Minute).UTC(), *waiting.LatestSafeStart,
+			"the evidence keeps reporting the raw safe start")
+	})
+
+	t.Run("a run due exactly at the reference time is detected with zero delay", func(t *testing.T) {
+		// the skip only covers runs strictly in the future: a run due right now is a
+		// legitimate (zero-delay) observation
+		target := buildTargetWithB1(func(b1Run *scheduler.JobRunSummary) {
+			b1Run.ScheduledAt = referenceTime
+		})
+		finding := permissiveFinding(target)
+		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
+			"job_b1": {
+				JobName: "job_b1",
+				JobSLAState: scheduler.JobSLAState{
+					InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
+					EstimatedDuration: durPtr(30 * time.Minute),
+				},
+				Status: scheduler.SLABreachCauseNotStarted,
+				JobRun: scheduler.JobRunSummary{JobName: "job_b1", ScheduledAt: referenceTime},
+			},
+		}
+		detections := publisher.Evaluate(rootcause.TargetEvaluation{
+			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
+			Finding: finding,
+		})
+		matched := detectionsByReason(detections, scheduler.TierWaitingUpstream)
+		assert.Len(t, matched, 1)
+		assert.Equal(t, 0, matched[0].Reason.InducedDelaySeconds)
+	})
+}
+
+// buildTargetWithB1 is the TestPublisher_WaitingUpstreamSafeStart fixture with a hook to
+// adjust b1's run before the lineage is assembled, so schedule variations keep the same
+// shape as the original geometry.
+func buildTargetWithB1(adjustB1 func(b1Run *scheduler.JobRunSummary)) *scheduler.JobLineageSummary {
+	a2Run := makeRun("job_a2", testBaseTime.Add(-2*time.Hour),
+		ptr(testBaseTime.Add(-2*time.Hour)), ptr(testBaseTime.Add(-90*time.Minute)), "success")
+	b1Run := makeRun("job_b1", testBaseTime.Add(-time.Hour), nil, nil, "")
+	if adjustB1 != nil {
+		adjustB1(b1Run)
+	}
+	targetRun := makeRun("job_target", testBaseTime,
+		ptr(testBaseTime.Add(time.Hour)), nil, "running")
+	target := makeLineage("job_target", testTenant, targetRun,
+		makeLineage("job_b1", tenantProjB, b1Run,
+			makeLineage("job_a2", tenantProjA, a2Run)))
+	return target
 }
 
 // TestPublisher_CauseChain anchors RUNTIME_DELAY and THIRD_PARTY_DELAY attribution on the

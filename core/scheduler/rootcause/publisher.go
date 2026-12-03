@@ -144,7 +144,7 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 			Project:     state.Tenant.ProjectName().String(),
 			Job:         state.JobName.String(),
 			ScheduledAt: scheduler.TimePtr(state.JobRun.ScheduledAt),
-			Level:       finding.Bottleneck.Level[state.JobName],
+			Level:       state.RelativeLevel,
 			Status:      string(state.Status),
 			InferredSLA: state.InferredSLA,
 		}
@@ -162,7 +162,7 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 			}
 		}
 		if i < len(finding.OriginPaths) && finding.OriginPaths[i] != nil {
-			source.Chain = chainEvidence(finding, finding.OriginPaths[i])
+			source.Chain = chainEvidence(finding.OriginPaths[i])
 		}
 		sources = append(sources, source)
 	}
@@ -171,7 +171,7 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 
 // chainEvidence reverses the target→origin path into an origin→target trace with each
 // node's target-relative level and inferred SLA, keeping the origin side when capping.
-func chainEvidence(finding *BreachFinding, path []*scheduler.JobState) []scheduler.EvidenceChainNode {
+func chainEvidence(path []*scheduler.JobState) []scheduler.EvidenceChainNode {
 	chain := make([]scheduler.EvidenceChainNode, 0, len(path))
 	for i := len(path) - 1; i >= 0; i-- {
 		state := path[i]
@@ -181,7 +181,7 @@ func chainEvidence(finding *BreachFinding, path []*scheduler.JobState) []schedul
 		chain = append(chain, scheduler.EvidenceChainNode{
 			Project:     state.Tenant.ProjectName().String(),
 			Job:         state.JobName.String(),
-			Level:       finding.Bottleneck.Level[state.JobName],
+			Level:       state.RelativeLevel,
 			InferredSLA: state.InferredSLA,
 		})
 	}
@@ -403,7 +403,7 @@ func waitingUpstreamEvidence(walk *scheduler.LineageWalkResult, node *scheduler.
 	section := &scheduler.WaitingUpstreamEvidence{NodeState: string(node.State)}
 	run := node.JobRunSummary
 	overdueSeconds := 0
-	if state := finding.BreachStates[node.JobName]; state != nil {
+	if state := finding.BreachStateOf(scheduler.NewJobRunKey(node.JobName, run.ScheduledAt)); state != nil {
 		if state.InferredSLA != nil {
 			section.InferredSLA = state.InferredSLA
 		}
@@ -446,16 +446,14 @@ func waitingUpstreamEvidence(walk *scheduler.LineageWalkResult, node *scheduler.
 }
 
 // isPastSafeStart reports whether the node's run is flagged NOT_STARTED by the inferred-SLA
-// analysis; the run must match so a diamond's other runs don't qualify the node.
+// analysis. The lookup is per run, so a diamond's other runs of the same job never qualify
+// the node.
 func isPastSafeStart(node *scheduler.JobExecutionSummary, finding *BreachFinding) bool {
 	if finding == nil {
 		return false
 	}
-	state, ok := finding.BreachStates[node.JobName]
-	if !ok || state.Status != scheduler.SLABreachCauseNotStarted {
-		return false
-	}
-	return state.JobRun.ScheduledAt.UTC().Equal(node.JobRunSummary.ScheduledAt.UTC())
+	state := finding.BreachStateOf(scheduler.NewJobRunKey(node.JobName, node.JobRunSummary.ScheduledAt))
+	return state != nil && state.Status == scheduler.SLABreachCauseNotStarted
 }
 
 func isStuckState(node *scheduler.JobExecutionSummary) bool {
@@ -877,13 +875,11 @@ func componentBase(node *scheduler.JobExecutionSummary, inducedSeconds int, find
 	if finding == nil {
 		return base
 	}
-	base.Level = finding.Bottleneck.Level[node.JobName]
-	for _, state := range finding.Origins {
-		if state.JobName == node.JobName {
-			base.IsBreachSource = true
-			break
-		}
-	}
+	// level and breach-source flag are per run: a different run of the same job must not
+	// inherit either
+	runKey := scheduler.NewJobRunKey(node.JobName, node.JobRunSummary.ScheduledAt)
+	base.Level = finding.LevelOf(runKey)
+	base.IsBreachSource = finding.IsOrigin(runKey)
 	return base
 }
 

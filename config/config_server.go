@@ -260,6 +260,7 @@ type DexClientConfig struct {
 type ReplayConfig struct {
 	ReplayTimeoutInMinutes            int               `mapstructure:"replay_timeout_in_minutes" default:"180"`
 	ExecutionIntervalInSeconds        int               `mapstructure:"execution_interval_in_seconds" default:"120"`
+	MaxParallelRuns                   int               `mapstructure:"max_parallel_runs"`
 	PluginExecutionProjectConfigNames map[string]string `mapstructure:"plugin_execution_project_config_names"`
 }
 

@@ -96,12 +96,88 @@ func detectionsByReason(detections []scheduler.RootCauseDetection, reason schedu
 // The reason detectors operate on the walk, not on the finding, so tier tests only need
 // the gate satisfied; gate-specific tests build their own findings.
 func permissiveFinding(target *scheduler.JobLineageSummary) *rootcause.BreachFinding {
-	return &rootcause.BreachFinding{
+	return withRunKeys(target, &rootcause.BreachFinding{
 		Origins: []*scheduler.JobState{{
 			JobName: target.JobName,
 			JobRun:  scheduler.JobRunSummary{JobName: target.JobName},
 		}},
+	})
+}
+
+// withRunKeys derives the per-run fields of a hand-built finding from its per-job fixtures,
+// mirroring what the real finder produces: the Publisher reads the finding per run, while
+// the fixtures describe it per job (the pre-per-run shape).
+func withRunKeys(target *scheduler.JobLineageSummary, f *rootcause.BreachFinding) *rootcause.BreachFinding {
+	runsByJob := map[scheduler.JobName][]*scheduler.JobRunSummary{}
+	var collect func(n *scheduler.JobLineageSummary)
+	collect = func(n *scheduler.JobLineageSummary) {
+		if n == nil {
+			return
+		}
+		if _, seen := runsByJob[n.JobName]; !seen {
+			runsByJob[n.JobName] = n.DistinctRuns()
+		}
+		for _, up := range n.Upstreams {
+			collect(up)
+		}
 	}
+	collect(target)
+
+	// states in the fixtures often leave RelativeLevel unset; the level map is the source
+	// of truth there
+	fixLevel := func(state *scheduler.JobState) {
+		if state == nil || state.RelativeLevel != 0 {
+			return
+		}
+		if level, ok := f.Bottleneck.Level[state.JobName]; ok && level != 0 {
+			state.RelativeLevel = level
+		}
+	}
+
+	f.RunSLAs = map[scheduler.JobRunKey]*rootcause.RunSLA{}
+	f.RunBreachStates = map[scheduler.JobRunKey]*scheduler.JobState{}
+	for jobName, level := range f.Bottleneck.Level {
+		for _, run := range runsByJob[jobName] {
+			key := scheduler.NewJobRunKey(jobName, run.ScheduledAt)
+			f.RunSLAs[key] = &rootcause.RunSLA{Key: key, Level: level}
+		}
+	}
+	for _, path := range f.OriginPaths {
+		for _, state := range path {
+			fixLevel(state)
+		}
+	}
+	for _, state := range f.BreachStates {
+		fixLevel(state)
+		key := scheduler.NewJobRunKey(state.JobName, resolveFixtureRun(state.JobName, state.JobRun.ScheduledAt, runsByJob))
+		f.RunBreachStates[key] = state
+		if _, ok := f.RunSLAs[key]; !ok {
+			f.RunSLAs[key] = &rootcause.RunSLA{Key: key, Level: state.RelativeLevel}
+		}
+	}
+	for _, origin := range f.Origins {
+		fixLevel(origin)
+		key := scheduler.NewJobRunKey(origin.JobName, resolveFixtureRun(origin.JobName, origin.JobRun.ScheduledAt, runsByJob))
+		if _, ok := f.RunBreachStates[key]; !ok {
+			f.RunBreachStates[key] = origin
+		}
+		if _, ok := f.RunSLAs[key]; !ok {
+			f.RunSLAs[key] = &rootcause.RunSLA{Key: key, Level: origin.RelativeLevel}
+		}
+	}
+	return f
+}
+
+// resolveFixtureRun maps a zero-valued fixture schedule onto the job's earliest run in the
+// lineage, so the run key matches what the walk carries.
+func resolveFixtureRun(jobName scheduler.JobName, at time.Time, runsByJob map[scheduler.JobName][]*scheduler.JobRunSummary) time.Time {
+	if !at.IsZero() {
+		return at
+	}
+	if runs := runsByJob[jobName]; len(runs) > 0 {
+		return runs[0].ScheduledAt
+	}
+	return at
 }
 
 func eval(target *scheduler.JobLineageSummary, historical map[scheduler.JobName]time.Duration, referenceTime time.Time) []scheduler.RootCauseDetection {
@@ -411,7 +487,7 @@ func TestPublisher_Evaluate(t *testing.T) {
 
 		detections := testPublisher().Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 
 		for _, detection := range detectionsByReason(detections, scheduler.TierRuntimeDelay) {
@@ -476,7 +552,7 @@ func TestPublisher_Evaluate(t *testing.T) {
 			Target:          target,
 			HistoricalByJob: map[scheduler.JobName]time.Duration{"job_target": 90 * time.Minute},
 			ReferenceTime:   referenceTime,
-			Finding:         finding,
+			Finding:         withRunKeys(target, finding),
 		})
 
 		failed := detectionsByReason(detections, scheduler.TierFailedUpstream)
@@ -537,7 +613,7 @@ func TestPublisher_Evaluate(t *testing.T) {
 			Target:          target,
 			HistoricalByJob: map[scheduler.JobName]time.Duration{"job_target": targetBaseline, "job_upstream": 10 * time.Minute},
 			ReferenceTime:   referenceTime,
-			Finding:         finding,
+			Finding:         withRunKeys(target, finding),
 		})
 
 		matched := detectionsByReason(detections, scheduler.TierRuntimeDelay)
@@ -733,7 +809,7 @@ func TestPublisher_Evaluate(t *testing.T) {
 		}
 		detections := testPublisher().Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 
 		matched := detectionsByReason(detections, scheduler.TierWaitingUpstream)
@@ -784,7 +860,7 @@ func TestPublisher_Evaluate(t *testing.T) {
 		}
 		detections := testPublisher().Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 
 		matched := detectionsByReason(detections, scheduler.TierWaitingUpstream)
@@ -994,7 +1070,7 @@ func TestPublisher_InferredBreachGate(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 		assert.Empty(t, detections)
 	})
@@ -1034,7 +1110,7 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 		assert.Len(t, detectionsByReason(detections, scheduler.TierWaitingUpstream), 1)
 	})
@@ -1045,7 +1121,7 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		finding := permissiveFinding(target)
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 		assert.Empty(t, detectionsByReason(detections, scheduler.TierWaitingUpstream))
 	})
@@ -1064,7 +1140,7 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 		assert.Empty(t, detectionsByReason(detections, scheduler.TierWaitingUpstream))
 	})
@@ -1093,7 +1169,7 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 		assert.Empty(t, detectionsByReason(detections, scheduler.TierWaitingUpstream))
 	})
@@ -1120,7 +1196,7 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 		matched := detectionsByReason(detections, scheduler.TierWaitingUpstream)
 		assert.Len(t, matched, 1)
@@ -1151,7 +1227,7 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 		matched := detectionsByReason(detections, scheduler.TierWaitingUpstream)
 		assert.Len(t, matched, 1)
@@ -1215,7 +1291,7 @@ func TestPublisher_CauseChain(t *testing.T) {
 	t.Run("attribution follows the breach origin's chain, not the target's whole wait chain", func(t *testing.T) {
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 
 		runtime := detectionsByReason(detections, scheduler.TierRuntimeDelay)
@@ -1239,7 +1315,7 @@ func TestPublisher_CauseChain(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: b1Finding,
+			Finding: withRunKeys(target, b1Finding),
 		})
 
 		thirdParty := detectionsByReason(detections, scheduler.TierThirdPartyDelay)
@@ -1268,7 +1344,7 @@ func TestPublisher_CauseChain(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: startedTarget, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: b1Finding,
+			Finding: withRunKeys(startedTarget, b1Finding),
 		})
 
 		schedulerDetections := detectionsByReason(detections, scheduler.TierSchedulerDelay)
@@ -1288,7 +1364,7 @@ func TestPublisher_CauseChain(t *testing.T) {
 		}
 		detections := publisher.Evaluate(rootcause.TargetEvaluation{
 			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime,
-			Finding: finding,
+			Finding: withRunKeys(target, finding),
 		})
 
 		// the full wait chain includes c1, whose runtime is at its baseline, and a2
@@ -1322,7 +1398,7 @@ func TestPublisher_EarlyBreachEvidence(t *testing.T) {
 	}
 	evaluate := func(f *rootcause.BreachFinding) []scheduler.RootCauseDetection {
 		return detectionsByReason(testPublisher().Evaluate(rootcause.TargetEvaluation{
-			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime, Finding: f,
+			Target: target, HistoricalByJob: historical, ReferenceTime: referenceTime, Finding: withRunKeys(target, f),
 		}), scheduler.TierRuntimeDelay)
 	}
 
@@ -1353,4 +1429,95 @@ func TestPublisher_EarlyBreachEvidence(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPublisher_BreachSourceIsPerRun(t *testing.T) {
+	// job_b1 sits in the walk at two runs (one per downstream path). The finding's only
+	// breach origin is a1; neither b1 run may be marked as a breach source, and each b1
+	// component carries the level of ITS run, not the job-level tightest one.
+	b1RunA := makeRun("job_b1", testBaseTime.Add(-3*time.Hour),
+		ptr(testBaseTime.Add(-3*time.Hour)), ptr(testBaseTime.Add(-2*time.Hour-15*time.Minute)), "success")
+	b1RunB := makeRun("job_b1", testBaseTime.Add(-time.Hour),
+		ptr(testBaseTime.Add(-time.Hour)), ptr(testBaseTime.Add(-30*time.Minute)), "success")
+	a1Run := makeRun("job_a1", testBaseTime.Add(-90*time.Minute),
+		ptr(testBaseTime.Add(-90*time.Minute)), ptr(testBaseTime.Add(-30*time.Minute)), "success")
+	mRun := makeRun("job_m", testBaseTime.Add(-2*time.Hour),
+		ptr(testBaseTime.Add(-2*time.Hour)), ptr(testBaseTime.Add(-1*time.Hour-55*time.Minute)), "success")
+	targetRun := makeRun("job_target", testBaseTime,
+		ptr(testBaseTime.Add(time.Hour)), nil, "running")
+
+	b1Node := makeLineage("job_b1", tenantProjB, b1RunA)
+	b1Node.AddRun(scheduler.NewJobRunKey("job_m", b1RunB.ScheduledAt), b1RunB)
+	a1Node := makeLineage("job_a1", tenantProjA, a1Run, b1Node)
+	mNode := makeLineage("job_m", tenantProjA, mRun, b1Node)
+	target := makeLineage("job_target", testTenant, targetRun, a1Node, mNode)
+
+	originState := &scheduler.JobState{
+		JobName: "job_a1",
+		Tenant:  tenantProjA,
+		JobSLAState: scheduler.JobSLAState{
+			InferredSLA:       ptr(testBaseTime.Add(30 * time.Minute)),
+			EstimatedDuration: durPtr(time.Hour),
+		},
+		Status:        scheduler.SLABreachCauseRunningLate,
+		RelativeLevel: 1,
+		JobRun:        *a1Run,
+	}
+	finding := &rootcause.BreachFinding{
+		Origins: []*scheduler.JobState{originState},
+		RunSLAs: map[scheduler.JobRunKey]*rootcause.RunSLA{
+			scheduler.NewJobRunKey("job_target", targetRun.ScheduledAt): {Level: 0},
+			scheduler.NewJobRunKey("job_a1", a1Run.ScheduledAt):         {Level: 1},
+			scheduler.NewJobRunKey("job_m", mRun.ScheduledAt):           {Level: 1},
+			scheduler.NewJobRunKey("job_b1", b1RunA.ScheduledAt):        {Level: 3},
+			scheduler.NewJobRunKey("job_b1", b1RunB.ScheduledAt):        {Level: 2},
+		},
+		RunBreachStates: map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_a1", a1Run.ScheduledAt): originState,
+		},
+		// legacy view kept consistent for any remaining reader
+		Bottleneck: rootcause.BottleneckPath{Level: map[scheduler.JobName]int{
+			"job_target": 0, "job_a1": 1, "job_m": 1, "job_b1": 3,
+		}},
+	}
+
+	detections := testPublisher().Evaluate(rootcause.TargetEvaluation{
+		Target: target,
+		HistoricalByJob: map[scheduler.JobName]time.Duration{
+			"job_target": 2*time.Hour + time.Hour,
+			"job_a1":     10 * time.Minute,
+			"job_m":      10 * time.Minute,
+			"job_b1":     10 * time.Minute,
+		},
+		ReferenceTime: testBaseTime.Add(3 * time.Hour),
+		Finding:       finding,
+	})
+
+	matched := detectionsByReason(detections, scheduler.TierRuntimeDelay)
+	require.NotEmpty(t, matched)
+	components := matched[0].Reason.Evidence.Runtime.CalculationComponents
+
+	breachSources := 0
+	for _, component := range components {
+		if component.Job != "job_b1" {
+			if component.IsBreachSource {
+				breachSources++
+			}
+			continue
+		}
+		assert.False(t, component.IsBreachSource,
+			"no run of job_b1 is the breach origin: %s@%v", component.Job, component.ScheduledAt)
+		switch component.ScheduledAt.UTC() {
+		case b1RunA.ScheduledAt.UTC():
+			assert.Equal(t, 3, component.Level, "runA keeps its own level")
+		case b1RunB.ScheduledAt.UTC():
+			assert.Equal(t, 2, component.Level, "runB keeps its own level, not the job-level tightest")
+		}
+	}
+	for _, component := range components {
+		if component.Job == "job_a1" {
+			assert.True(t, component.IsBreachSource, "the a1 origin run is the breach source")
+		}
+	}
+	assert.Equal(t, 1, breachSources, "exactly the origin run is marked as breach source")
 }

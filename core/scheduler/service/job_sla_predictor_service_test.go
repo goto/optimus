@@ -643,7 +643,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobALineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime, // job-C is running, but not done yet
 				},
@@ -768,7 +768,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobALineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime,
 					TaskEndTime:   &jobCTaskEndTime,
@@ -932,7 +932,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime, // job-C is running, but not done yet
 				},
-				scheduler.NewJobRunKey(jobA1Lineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime, // job-C is running, but not done yet
 				},
@@ -1188,7 +1188,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobALineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime,
 					TaskEndTime:   &jobCTaskEndTime,
@@ -1293,7 +1293,7 @@ func TestIdentifySLABreaches_AsymmetricCases(t *testing.T) {
 				ScheduleInterval: interval,
 				IsEnabled:        true,
 				RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-					scheduler.NewJobRunKey("job-A", run.ScheduledAt): run,
+					scheduler.NewJobRunKey(name, run.ScheduledAt): run,
 				},
 				Upstreams: []*scheduler.JobLineageSummary{},
 			}
@@ -1305,6 +1305,18 @@ func TestIdentifySLABreaches_AsymmetricCases(t *testing.T) {
 		c.Upstreams = []*scheduler.JobLineageSummary{f}
 		f.Upstreams = []*scheduler.JobLineageSummary{d}
 		d.Upstreams = []*scheduler.JobLineageSummary{e}
+		// link each upstream under its downstream run key (resolver style) so per-run SLA
+		// propagation follows the same edges the production lineage carries
+		link := func(downstream *scheduler.JobLineageSummary, upstreams ...*scheduler.JobLineageSummary) {
+			for _, up := range upstreams {
+				up.AddRun(scheduler.NewJobRunKey(downstream.JobName, up.TargetRun().ScheduledAt), up.TargetRun())
+			}
+		}
+		link(a, b, c)
+		link(b, d)
+		link(c, f)
+		link(f, d)
+		link(d, e)
 		return a
 	}
 
@@ -1537,11 +1549,11 @@ func TestIdentifySLABreach(t *testing.T) {
 		jobTargetLineageMap["job-A"].TargetRun().TaskStartTime = nil
 		jobTargetLineageMap["job-A"].TargetRun().TaskEndTime = nil
 		jobTargetLineageMap["job-A"].TargetRun().JobEndTime = nil
-		jobTargetLineageMap["job-B"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).TaskStartTime = nil
-		jobTargetLineageMap["job-B"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-B"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).JobEndTime = nil
-		jobTargetLineageMap["job-C"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-C"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).JobEndTime = nil
+		jobTargetLineageMap["job-B"].TargetRun().TaskStartTime = nil
+		jobTargetLineageMap["job-B"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-B"].TargetRun().JobEndTime = nil
+		jobTargetLineageMap["job-C"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-C"].TargetRun().JobEndTime = nil
 
 		skipJobNames := map[scheduler.JobName]bool{}
 
@@ -1573,13 +1585,13 @@ func TestIdentifySLABreach(t *testing.T) {
 		// job-1 .. job-17 are not started yet
 		for i := 1; i < 18; i++ {
 			jobName := scheduler.JobName(fmt.Sprintf("job-%d", i))
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskStartTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskStartTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().JobEndTime = nil
 		}
 		// job-18 is running late
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().JobEndTime = nil
 
 		skipJobNames := map[scheduler.JobName]bool{}
 
@@ -1611,13 +1623,13 @@ func TestIdentifySLABreach(t *testing.T) {
 		// job-1 .. job-17 are not started yet
 		for i := 1; i < 18; i++ {
 			jobName := scheduler.JobName(fmt.Sprintf("job-%d", i))
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskStartTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskStartTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().JobEndTime = nil
 		}
 		// job-18 is running late
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().JobEndTime = nil
 
 		skipJobNames := map[scheduler.JobName]bool{}
 
@@ -1656,7 +1668,7 @@ func TestIdentifySLABreach(t *testing.T) {
 			JobName:   "job-C",
 			IsEnabled: true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey("job-A", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobCStartTime},
+				scheduler.NewJobRunKey("job-B", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobCStartTime},
 			},
 			Upstreams: []*scheduler.JobLineageSummary{},
 		}
@@ -1719,7 +1731,7 @@ func TestIdentifySLABreach(t *testing.T) {
 			JobName:   "job-D",
 			IsEnabled: true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey("job-A", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobDStartTime},
+				scheduler.NewJobRunKey("job-C", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobDStartTime},
 			},
 			Upstreams: []*scheduler.JobLineageSummary{},
 		}
@@ -1952,7 +1964,8 @@ func generateLineageWithSLAStates(slaPredictorService *service.JobSLAPredictorSe
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobNameTarget, scheduledAt): {
+				// the node's own run, keyed by itself; upstream links are added below
+				scheduler.NewJobRunKey(jobName, scheduledAt): {
 					ScheduledAt: scheduledAt,
 				},
 			},
@@ -1970,6 +1983,9 @@ func generateLineageWithSLAStates(slaPredictorService *service.JobSLAPredictorSe
 		upstreamJobLineage := jobTargetLineageMap[upstreamJobName]
 
 		currentJobLineage.Upstreams = []*scheduler.JobLineageSummary{upstreamJobLineage}
+		// the upstream carries, under the downstream's run key, the run the downstream
+		// depends on (resolver style) so per-run SLA propagation follows the real edges
+		upstreamJobLineage.AddRun(scheduler.NewJobRunKey(currentJobName, scheduledAt), upstreamJobLineage.TargetRun())
 	}
 
 	slaStates, _ := slaPredictorService.CalculateInferredSLAs(jobTargetLineageMap[jobNameTarget], jobDurations, &targetSLA, damperFactor)
@@ -1982,7 +1998,7 @@ func generateLineageWithSLAStates(slaPredictorService *service.JobSLAPredictorSe
 		taskEndTime := currentInferredSLA.Add(-1 * time.Minute)                                   // ended 1 min earlier than inferred SLA
 
 		jobLineage := jobTargetLineageMap[jobName]
-		jobRunSummary := jobLineage.GetRunForDownstream(scheduler.NewJobRunKey(jobNameTarget, time.Time{}))
+		jobRunSummary := jobLineage.TargetRun()
 		jobRunSummary.TaskStartTime = &taskStartTime
 		jobRunSummary.TaskEndTime = &taskEndTime
 		jobRunSummary.JobEndTime = &taskEndTime

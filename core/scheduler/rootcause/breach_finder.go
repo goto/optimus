@@ -18,25 +18,15 @@ type BreachFinding struct {
 	// RunSLAs holds the inferred SLA (with level and predecessor) of every run the
 	// analysis reached, keyed by (job, scheduled_at).
 	RunSLAs map[scheduler.JobRunKey]*RunSLA
-	// RunBreachStates maps every breaching run to its state; Status is
+	// BreachStates maps every breaching run to its state; Status is
 	// SLABreachCauseRunningLate or SLABreachCauseNotStarted.
-	RunBreachStates map[scheduler.JobRunKey]*scheduler.JobState
+	BreachStates map[scheduler.JobRunKey]*scheduler.JobState
 	// Origins are the breaching runs with no breaching direct upstream run — the graph-rule
 	// root causes — sorted by job name for deterministic results.
 	Origins []*scheduler.JobState
 	// OriginPaths holds, parallel to Origins, the target-to-origin path (following the
 	// per-run predecessor chain); entries are nil when no path could be reconstructed.
 	OriginPaths [][]*scheduler.JobState
-
-	// DEPRECATED per-job views, collapsed from the per-run result and kept while the
-	// Publisher and older callers migrate. The per-job SLA is the tightest one across the
-	// job's runs (the historical meaning); the per-job breach state is the earliest
-	// breaching run. Both are removed in a follow-up change.
-	InferredSLAs map[scheduler.JobName]*time.Time
-	Bottleneck   BottleneckPath
-	SLAStates    map[scheduler.JobName]*scheduler.JobSLAState
-	BreachStates map[scheduler.JobName]*scheduler.JobState
-	NodeByName   map[scheduler.JobName]*scheduler.JobLineageSummary
 }
 
 // LevelOf returns the target-relative level of the given run, 0 when unknown.
@@ -52,10 +42,10 @@ func (f *BreachFinding) LevelOf(key scheduler.JobRunKey) int {
 
 // BreachStateOf returns the breach state of the given run, nil when it is not breaching.
 func (f *BreachFinding) BreachStateOf(key scheduler.JobRunKey) *scheduler.JobState {
-	if f == nil || f.RunBreachStates == nil {
+	if f == nil || f.BreachStates == nil {
 		return nil
 	}
-	return f.RunBreachStates[key]
+	return f.BreachStates[key]
 }
 
 // IsOrigin reports whether the given run is one of the breach origins.
@@ -115,8 +105,8 @@ func (i *Identifier) FindInferredBreaches(
 	early EarlyBreachConfig,
 ) *BreachFinding {
 	finding := &BreachFinding{
-		RunSLAs:         map[scheduler.JobRunKey]*RunSLA{},
-		RunBreachStates: map[scheduler.JobRunKey]*scheduler.JobState{},
+		RunSLAs:      map[scheduler.JobRunKey]*RunSLA{},
+		BreachStates: map[scheduler.JobRunKey]*scheduler.JobState{},
 	}
 	if jobTarget == nil || targetedSLA == nil {
 		return finding
@@ -136,10 +126,9 @@ func (i *Identifier) FindInferredBreaches(
 	origins, originPaths := breachOrigins(runSLAs, breachStates)
 
 	finding.RunSLAs = runSLAs
-	finding.RunBreachStates = breachStates
+	finding.BreachStates = breachStates
 	finding.Origins = origins
 	finding.OriginPaths = originPaths
-	populateLegacyFinding(finding, jobDurations, startOffsets)
 	return finding
 }
 
@@ -358,51 +347,5 @@ func newRunSLAStateFromRunSLA(runSLA *RunSLA) scheduler.JobSLAState {
 	sla := runSLA.InferredSLA
 	return scheduler.JobSLAState{
 		InferredSLA: &sla,
-	}
-}
-
-// populateLegacyFinding collapses the per-run result into the deprecated per-job fields so
-// callers that have not migrated keep working. The collapsed per-job SLA is the tightest one
-// across the job's runs — the historical meaning of the per-job calculation — and the
-// collapsed breach state is the earliest breaching run of the job (the per-job code also
-// kept the first breaching run in ascending schedule order). Each JobState already carries
-// the SLA of ITS run, which is where the per-run correctness lives.
-//
-// TODO: deprecated, removed together with the Publisher migration.
-func populateLegacyFinding(finding *BreachFinding, jobDurations, startOffsets map[scheduler.JobName]*time.Duration) {
-	finding.InferredSLAs = map[scheduler.JobName]*time.Time{}
-	finding.SLAStates = map[scheduler.JobName]*scheduler.JobSLAState{}
-	finding.Bottleneck = BottleneckPath{
-		Pred:  map[scheduler.JobName]scheduler.JobName{},
-		Level: map[scheduler.JobName]int{},
-	}
-	finding.NodeByName = map[scheduler.JobName]*scheduler.JobLineageSummary{}
-
-	tightest := map[scheduler.JobName]*RunSLA{}
-	for _, runSLA := range finding.RunSLAs {
-		finding.NodeByName[runSLA.Key.JobName] = runSLA.Node
-		if current, ok := tightest[runSLA.Key.JobName]; !ok || runSLA.InferredSLA.Before(current.InferredSLA) {
-			tightest[runSLA.Key.JobName] = runSLA
-		}
-	}
-	for jobName, runSLA := range tightest {
-		sla := runSLA.InferredSLA
-		finding.InferredSLAs[jobName] = &sla
-		finding.Bottleneck.Level[jobName] = runSLA.Level
-		if runSLA.HasPred {
-			finding.Bottleneck.Pred[jobName] = runSLA.Pred.JobName
-		}
-		finding.SLAStates[jobName] = &scheduler.JobSLAState{
-			EstimatedDuration:     jobDurations[jobName],
-			InferredSLA:           &sla,
-			HistoricalStartOffset: startOffsets[jobName],
-		}
-	}
-
-	finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{}
-	for _, state := range finding.RunBreachStates {
-		if current, ok := finding.BreachStates[state.JobName]; !ok || state.JobRun.ScheduledAt.Before(current.JobRun.ScheduledAt) {
-			finding.BreachStates[state.JobName] = state
-		}
 	}
 }

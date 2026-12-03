@@ -579,7 +579,7 @@ func TestIdentifier_SameJobReachedAtTwoRuns(t *testing.T) {
 
 	finding := identifier.FindInferredBreaches(context.Background(), nodeT, jobDurations, nil, &targetSLA, nil, damper, referenceTime, rootcause.EarlyBreachConfig{})
 
-	state, ok := finding.BreachStates["job-a"]
+	state, ok := finding.BreachStates[scheduler.NewJobRunKey("job-a", day(15))]
 	assert.True(t, ok, "job-A must be flagged breaching via its A@15 run, got: %+v", finding.BreachStates)
 	assert.Equal(t, day(15), state.JobRun.ScheduledAt,
 		"the flagged run must be the A@15 run, not the collapsed job-level A@20 entry")

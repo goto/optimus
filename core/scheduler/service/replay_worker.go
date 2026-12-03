@@ -190,9 +190,7 @@ func (w *ReplayWorker) startExecutionLoop(ctx context.Context, replayID uuid.UUI
 
 		syncedRunStatus, err := w.FetchAndSyncStatus(ctx, replayWithRun, jobCron)
 		if err != nil {
-			// Sequential replay must know the current partition state before triggering the next run.
-			// On transient Airflow errors, wait for the next poll instead of failing immediately.
-			if !replayWithRun.Replay.Config().Parallel && utils.IsRetryableClientError(err) {
+			if (!replayWithRun.Replay.Config().Parallel || w.config.MaxParallelRuns > 0) && utils.IsRetryableClientError(err) {
 				w.logger.Warn("[ReplayID: %s] unable to sync run status from scheduler, will retry on next interval: %s", replayID, err)
 				replayWorkerLoopDuration.WithLabelValues(replayID.String()).Set(time.Since(loopStartTime).Seconds())
 				continue
@@ -237,33 +235,44 @@ func (w *ReplayWorker) startExecutionLoop(ctx context.Context, replayID uuid.UUI
 func (w *ReplayWorker) continueExecution(ctx context.Context, runs scheduler.JobRunStatusList,
 	replayWithRun *scheduler.ReplayWithRun, jobCron *cron.ScheduleSpec,
 ) (scheduler.JobRunStatusList, error) {
-	// pick runs to be triggered
 	statesForReplay := []scheduler.State{scheduler.StatePending, scheduler.StateMissing}
 	toBeReplayedRuns := runs.GetSortedRunsByStates(statesForReplay)
 	if len(toBeReplayedRuns) == 0 {
 		return runs, nil
 	}
 
-	var updatedRuns []*scheduler.JobRunStatus
-	if replayWithRun.Replay.Config().Parallel {
-		if err := w.replayRunOnScheduler(ctx, jobCron, replayWithRun.Replay, toBeReplayedRuns...); err != nil {
-			return nil, err
-		}
-		updatedRuns = scheduler.JobRunStatusList(toBeReplayedRuns).OverrideWithStatus(scheduler.StateInProgress)
-	} else {
-		// sequential should work when there's no in_progress state on existing runs
-		inProgressRuns := runs.GetSortedRunsByStates([]scheduler.State{scheduler.StateInProgress})
-		if len(inProgressRuns) > 0 {
-			w.logger.Info("[ReplayID: %s] %d run is in progress, skip sequential iteration", replayWithRun.Replay.ID(), len(inProgressRuns))
-			return runs, nil
-		}
-		if err := w.replayRunOnScheduler(ctx, jobCron, replayWithRun.Replay, toBeReplayedRuns[0]); err != nil {
-			return nil, err
-		}
-		updatedRuns = scheduler.JobRunStatusList(toBeReplayedRuns[:1]).OverrideWithStatus(scheduler.StateInProgress)
+	runsToTrigger, ok := w.selectRunsToTrigger(replayWithRun.Replay, runs, toBeReplayedRuns)
+	if !ok {
+		return runs, nil
 	}
+
+	if err := w.replayRunOnScheduler(ctx, jobCron, replayWithRun.Replay, runsToTrigger...); err != nil {
+		return nil, err
+	}
+	updatedRuns := scheduler.JobRunStatusList(runsToTrigger).OverrideWithStatus(scheduler.StateInProgress)
 	updatedRunsMap := scheduler.JobRunStatusList(updatedRuns).ToRunStatusMap()
 	return runs.MergeWithUpdatedRuns(updatedRunsMap), nil
+}
+
+func (w *ReplayWorker) selectRunsToTrigger(replay *scheduler.Replay, runs scheduler.JobRunStatusList, toBeReplayedRuns []*scheduler.JobRunStatus) ([]*scheduler.JobRunStatus, bool) {
+	concurrencyLimit := w.config.MaxParallelRuns
+	if !replay.Config().Parallel {
+		concurrencyLimit = 1
+	}
+	if concurrencyLimit <= 0 {
+		return toBeReplayedRuns, true
+	}
+
+	inProgressCount := len(runs.GetSortedRunsByStates([]scheduler.State{scheduler.StateInProgress}))
+	availableSlots := concurrencyLimit - inProgressCount
+	if availableSlots <= 0 {
+		w.logger.Info("[ReplayID: %s] %d runs in progress (limit %d), skip iteration", replay.ID(), inProgressCount, concurrencyLimit)
+		return nil, false
+	}
+	if len(toBeReplayedRuns) > availableSlots {
+		return toBeReplayedRuns[:availableSlots], true
+	}
+	return toBeReplayedRuns, true
 }
 
 func (w *ReplayWorker) finishReplay(ctx context.Context, replayWithRun *scheduler.ReplayWithRun, syncedRunStatus scheduler.JobRunStatusList) error {
@@ -340,20 +349,11 @@ func (w *ReplayWorker) CancelReplayRunsOnScheduler(ctx context.Context, replay *
 }
 
 func (w *ReplayWorker) replayRunOnScheduler(ctx context.Context, jobCron *cron.ScheduleSpec, replayReq *scheduler.Replay, runs ...*scheduler.JobRunStatus) error {
-	// clear runs
 	pendingRuns := scheduler.JobRunStatusList(runs).GetSortedRunsByStates([]scheduler.State{scheduler.StatePending})
-	if l := len(pendingRuns); l > 0 {
-		startLogicalTime := pendingRuns[0].GetLogicalTime(jobCron)
-		endLogicalTime := pendingRuns[l-1].GetLogicalTime(jobCron)
-		w.logger.Info("[ReplayID: %s] clearing runs with startLogicalTime: %s, endLogicalTime: %s", replayReq.ID(), startLogicalTime, endLogicalTime)
-		// todo: instead of clearBatch, clear specific job run for more control and clarity
-		if err := w.scheduler.ClearBatch(ctx, replayReq.Tenant(), replayReq.JobName(), startLogicalTime, endLogicalTime); err != nil {
-			w.logger.Error("[ReplayID: %s] unable to clear job run: %s", replayReq.ID(), err)
-			return err
-		}
+	if err := w.clearPendingRuns(ctx, jobCron, replayReq, pendingRuns); err != nil {
+		return err
 	}
 
-	// create missing runs
 	missingRuns := scheduler.JobRunStatusList(runs).GetSortedRunsByStates([]scheduler.State{scheduler.StateMissing})
 	me := errors.NewMultiError("create runs")
 	for _, run := range missingRuns {
@@ -366,6 +366,38 @@ func (w *ReplayWorker) replayRunOnScheduler(ctx context.Context, jobCron *cron.S
 	}
 
 	return me.ToErr()
+}
+
+func (w *ReplayWorker) clearPendingRuns(ctx context.Context, jobCron *cron.ScheduleSpec, replayReq *scheduler.Replay, pendingRuns []*scheduler.JobRunStatus) error {
+	if len(pendingRuns) == 0 {
+		return nil
+	}
+
+	batchStart := pendingRuns[0]
+	batchEnd := pendingRuns[0]
+	for _, run := range pendingRuns[1:] {
+		if jobCron.Next(batchEnd.ScheduledAt).Equal(run.ScheduledAt) {
+			batchEnd = run
+			continue
+		}
+		if err := w.clearBatchRange(ctx, jobCron, replayReq, batchStart, batchEnd); err != nil {
+			return err
+		}
+		batchStart = run
+		batchEnd = run
+	}
+	return w.clearBatchRange(ctx, jobCron, replayReq, batchStart, batchEnd)
+}
+
+func (w *ReplayWorker) clearBatchRange(ctx context.Context, jobCron *cron.ScheduleSpec, replayReq *scheduler.Replay, startRun, endRun *scheduler.JobRunStatus) error {
+	startLogicalTime := startRun.GetLogicalTime(jobCron)
+	endLogicalTime := endRun.GetLogicalTime(jobCron)
+	w.logger.Info("[ReplayID: %s] clearing runs with startLogicalTime: %s, endLogicalTime: %s", replayReq.ID(), startLogicalTime, endLogicalTime)
+	if err := w.scheduler.ClearBatch(ctx, replayReq.Tenant(), replayReq.JobName(), startLogicalTime, endLogicalTime); err != nil {
+		w.logger.Error("[ReplayID: %s] unable to clear job run: %s", replayReq.ID(), err)
+		return err
+	}
+	return nil
 }
 
 // syncStatus syncs existing and incoming runs

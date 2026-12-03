@@ -30,8 +30,8 @@ type RunSLA struct {
 	HasPred bool
 }
 
-// CalculateRunSLAs computes per-run inferred SLAs for a target's lineage. It behaves like
-// CalculateInferredSLAs but keys every step by run (job, scheduled_at) instead of by job name:
+// CalculateRunSLAs computes per-run inferred SLAs for a target's lineage. It keys every
+// step by run (job, scheduled_at) instead of by job name:
 //
 //   - SLAs propagate only along edges that actually carry a run. The run of an upstream job
 //     implied by the current downstream run is looked up with RunsByDownstream (via

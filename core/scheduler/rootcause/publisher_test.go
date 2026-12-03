@@ -106,7 +106,8 @@ func permissiveFinding(target *scheduler.JobLineageSummary) *rootcause.BreachFin
 
 // withRunKeys derives the per-run fields of a hand-built finding from its per-job fixtures,
 // mirroring what the real finder produces: the Publisher reads the finding per run, while
-// the fixtures describe it per job (the pre-per-run shape).
+// the fixtures describe it per job (the pre-per-run shape). Levels come from the
+// target-first position along the origin paths.
 func withRunKeys(target *scheduler.JobLineageSummary, f *rootcause.BreachFinding) *rootcause.BreachFinding {
 	runsByJob := map[scheduler.JobName][]*scheduler.JobRunSummary{}
 	var collect func(n *scheduler.JobLineageSummary)
@@ -123,23 +124,23 @@ func withRunKeys(target *scheduler.JobLineageSummary, f *rootcause.BreachFinding
 	}
 	collect(target)
 
-	// states in the fixtures often leave RelativeLevel unset; the level map is the source
-	// of truth there
+	levelsByJob := map[scheduler.JobName]int{}
+	for _, path := range f.OriginPaths {
+		for idx, state := range path {
+			if state == nil {
+				continue
+			}
+			if _, ok := levelsByJob[state.JobName]; !ok {
+				levelsByJob[state.JobName] = idx
+			}
+		}
+	}
 	fixLevel := func(state *scheduler.JobState) {
 		if state == nil || state.RelativeLevel != 0 {
 			return
 		}
-		if level, ok := f.Bottleneck.Level[state.JobName]; ok && level != 0 {
+		if level, ok := levelsByJob[state.JobName]; ok && level != 0 {
 			state.RelativeLevel = level
-		}
-	}
-
-	f.RunSLAs = map[scheduler.JobRunKey]*rootcause.RunSLA{}
-	f.RunBreachStates = map[scheduler.JobRunKey]*scheduler.JobState{}
-	for jobName, level := range f.Bottleneck.Level {
-		for _, run := range runsByJob[jobName] {
-			key := scheduler.NewJobRunKey(jobName, run.ScheduledAt)
-			f.RunSLAs[key] = &rootcause.RunSLA{Key: key, Level: level}
 		}
 	}
 	for _, path := range f.OriginPaths {
@@ -147,10 +148,18 @@ func withRunKeys(target *scheduler.JobLineageSummary, f *rootcause.BreachFinding
 			fixLevel(state)
 		}
 	}
+
+	f.RunSLAs = map[scheduler.JobRunKey]*rootcause.RunSLA{}
+	for jobName, runs := range runsByJob {
+		level := levelsByJob[jobName]
+		for _, run := range runs {
+			key := scheduler.NewJobRunKey(jobName, run.ScheduledAt)
+			f.RunSLAs[key] = &rootcause.RunSLA{Key: key, Level: level}
+		}
+	}
 	for _, state := range f.BreachStates {
 		fixLevel(state)
 		key := scheduler.NewJobRunKey(state.JobName, resolveFixtureRun(state.JobName, state.JobRun.ScheduledAt, runsByJob))
-		f.RunBreachStates[key] = state
 		if _, ok := f.RunSLAs[key]; !ok {
 			f.RunSLAs[key] = &rootcause.RunSLA{Key: key, Level: state.RelativeLevel}
 		}
@@ -158,9 +167,6 @@ func withRunKeys(target *scheduler.JobLineageSummary, f *rootcause.BreachFinding
 	for _, origin := range f.Origins {
 		fixLevel(origin)
 		key := scheduler.NewJobRunKey(origin.JobName, resolveFixtureRun(origin.JobName, origin.JobRun.ScheduledAt, runsByJob))
-		if _, ok := f.RunBreachStates[key]; !ok {
-			f.RunBreachStates[key] = origin
-		}
 		if _, ok := f.RunSLAs[key]; !ok {
 			f.RunSLAs[key] = &rootcause.RunSLA{Key: key, Level: origin.RelativeLevel}
 		}
@@ -472,10 +478,6 @@ func TestPublisher_Evaluate(t *testing.T) {
 				{JobName: "job_a2", Tenant: tenantProjA, JobSLAState: scheduler.JobSLAState{InferredSLA: ptr(testBaseTime.Add(time.Hour))}},
 				originState,
 			}},
-			Bottleneck: rootcause.BottleneckPath{
-				Pred:  map[scheduler.JobName]scheduler.JobName{"job_a1": "job_target", "job_a2": "job_a1", "job_b1": "job_a2"},
-				Level: map[scheduler.JobName]int{"job_target": 0, "job_a1": 1, "job_a2": 2, "job_b1": 3},
-			},
 		}
 
 		historical := map[scheduler.JobName]time.Duration{
@@ -519,7 +521,8 @@ func TestPublisher_Evaluate(t *testing.T) {
 			// every calculation component carries its target-relative level and
 			// whether its job is itself a breach source
 			for _, component := range detection.Reason.Evidence.Runtime.CalculationComponents {
-				assert.Equal(t, finding.Bottleneck.Level[scheduler.JobName(component.Job)], component.Level)
+				runKey := scheduler.NewJobRunKey(scheduler.JobName(component.Job), *component.ScheduledAt)
+				assert.Equal(t, finding.RunSLAs[runKey].Level, component.Level)
 				assert.Equal(t, component.Job == "job_b1", component.IsBreachSource,
 					"only the origin job is marked as a breach source")
 			}
@@ -606,7 +609,6 @@ func TestPublisher_Evaluate(t *testing.T) {
 				JobRun: scheduler.JobRunSummary{JobName: "job_upstream", ScheduledAt: testBaseTime.Add(-time.Hour)},
 			}},
 			OriginPaths: [][]*scheduler.JobState{path},
-			Bottleneck:  rootcause.BottleneckPath{Level: levels},
 		}
 
 		detections := testPublisher().Evaluate(rootcause.TargetEvaluation{
@@ -796,8 +798,8 @@ func TestPublisher_Evaluate(t *testing.T) {
 		}
 
 		finding := permissiveFinding(target)
-		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
-			"job_b1": {
+		finding.BreachStates = map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_b1", testBaseTime.Add(-time.Hour)): {
 				JobName: "job_b1",
 				JobSLAState: scheduler.JobSLAState{
 					InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
@@ -847,8 +849,8 @@ func TestPublisher_Evaluate(t *testing.T) {
 		}
 
 		finding := permissiveFinding(target)
-		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
-			"job_b1": {
+		finding.BreachStates = map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_b1", testBaseTime.Add(-time.Hour)): {
 				JobName: "job_b1",
 				JobSLAState: scheduler.JobSLAState{
 					InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
@@ -1101,8 +1103,8 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 	t.Run("a stuck node past its latest safe start is detected", func(t *testing.T) {
 		target, b1Run := buildTarget()
 		finding := permissiveFinding(target)
-		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
-			"job_b1": {
+		finding.BreachStates = map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_b1", b1Run.ScheduledAt): {
 				JobName: "job_b1",
 				Status:  scheduler.SLABreachCauseNotStarted,
 				JobRun:  *b1Run,
@@ -1131,8 +1133,8 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 		// branch), so this walk's run is not stuck
 		target, _ := buildTarget()
 		finding := permissiveFinding(target)
-		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
-			"job_b1": {
+		finding.BreachStates = map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_b1", testBaseTime.Add(-3*time.Hour)): {
 				JobName: "job_b1",
 				Status:  scheduler.SLABreachCauseNotStarted,
 				JobRun:  scheduler.JobRunSummary{JobName: "job_b1", ScheduledAt: testBaseTime.Add(-3 * time.Hour)},
@@ -1155,8 +1157,8 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 			b1Run.ScheduledAt = futureScheduled
 		})
 		finding := permissiveFinding(target)
-		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
-			"job_b1": {
+		finding.BreachStates = map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_b1", futureScheduled): {
 				JobName: "job_b1",
 				JobSLAState: scheduler.JobSLAState{
 					// inferred SLA 12:00, safe start 11:30 — both before the reference time
@@ -1183,8 +1185,8 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 			b1Run.ScheduledAt = dueAt
 		})
 		finding := permissiveFinding(target)
-		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
-			"job_b1": {
+		finding.BreachStates = map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_b1", dueAt): {
 				JobName: "job_b1",
 				JobSLAState: scheduler.JobSLAState{
 					InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
@@ -1214,8 +1216,8 @@ func TestPublisher_WaitingUpstreamSafeStart(t *testing.T) {
 			b1Run.ScheduledAt = referenceTime
 		})
 		finding := permissiveFinding(target)
-		finding.BreachStates = map[scheduler.JobName]*scheduler.JobState{
-			"job_b1": {
+		finding.BreachStates = map[scheduler.JobRunKey]*scheduler.JobState{
+			scheduler.NewJobRunKey("job_b1", referenceTime): {
 				JobName: "job_b1",
 				JobSLAState: scheduler.JobSLAState{
 					InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
@@ -1472,13 +1474,10 @@ func TestPublisher_BreachSourceIsPerRun(t *testing.T) {
 			scheduler.NewJobRunKey("job_b1", b1RunA.ScheduledAt):        {Level: 3},
 			scheduler.NewJobRunKey("job_b1", b1RunB.ScheduledAt):        {Level: 2},
 		},
-		RunBreachStates: map[scheduler.JobRunKey]*scheduler.JobState{
+		BreachStates: map[scheduler.JobRunKey]*scheduler.JobState{
 			scheduler.NewJobRunKey("job_a1", a1Run.ScheduledAt): originState,
 		},
 		// legacy view kept consistent for any remaining reader
-		Bottleneck: rootcause.BottleneckPath{Level: map[scheduler.JobName]int{
-			"job_target": 0, "job_a1": 1, "job_m": 1, "job_b1": 3,
-		}},
 	}
 
 	detections := testPublisher().Evaluate(rootcause.TargetEvaluation{

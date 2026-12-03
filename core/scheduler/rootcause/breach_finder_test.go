@@ -78,8 +78,8 @@ func TestIdentifier_FindInferredBreaches(t *testing.T) {
 			assert.Equal(t, scheduler.JobName("job-B"), finding.OriginPaths[0][1].JobName)
 			assert.Equal(t, scheduler.JobName("job-C"), finding.OriginPaths[0][2].JobName)
 		}
-		assert.Equal(t, scheduler.JobName("job-B"), finding.Bottleneck.Pred[scheduler.JobName("job-C")])
-		assert.NotNil(t, finding.SLAStates[scheduler.JobName("job-B")].InferredSLA)
+		assert.Equal(t, scheduler.JobName("job-B"), finding.RunSLAs[scheduler.NewJobRunKey("job-C", scheduledAt)].Pred.JobName)
+		assert.NotNil(t, finding.RunSLAs[scheduler.NewJobRunKey("job-B", scheduledAt)].InferredSLA)
 	})
 
 	t.Run("collapses a diamond to the shared breach origin", func(t *testing.T) {
@@ -386,13 +386,11 @@ func TestIdentifier_FindInferredBreaches_PerRun(t *testing.T) {
 				"the origin's inferred SLA must not be earlier than its own schedule")
 		}
 		// the future short-path run is not flagged
-		assert.Nil(t, finding.RunBreachStates[scheduler.NewJobRunKey("job-x", runXShort.ScheduledAt)])
+		assert.Nil(t, finding.BreachStates[scheduler.NewJobRunKey("job-x", runXShort.ScheduledAt)])
 
-		// legacy per-job view: tightest SLA across runs, earliest breaching run as the state
-		assert.Equal(t, targetSLA.Add(-100*time.Minute), *finding.InferredSLAs["job-x"])
-		if state := finding.BreachStates["job-x"]; assert.NotNil(t, state) {
-			assert.Equal(t, day(21, 10), state.JobRun.ScheduledAt)
-		}
+		// the run-keyed breach state is the long-path run alone
+		assert.Len(t, finding.RunSLAs, 4)
+		assert.Len(t, finding.BreachStates, 1)
 	})
 
 	t.Run("only the breaching run of a job counts as an origin", func(t *testing.T) {
@@ -447,15 +445,14 @@ func TestIdentifier_FindInferredBreaches_PerRun(t *testing.T) {
 		finding := identifier.FindInferredBreaches(context.Background(), target, durations, nil, &targetSLA, nil, damper, referenceTime, rootcause.EarlyBreachConfig{})
 
 		// the healthy run is not flagged; only X@21:10 and M breach
-		assert.Nil(t, finding.RunBreachStates[scheduler.NewJobRunKey("job-x", runHealthy.ScheduledAt)])
-		assert.Len(t, finding.RunBreachStates, 2)
+		assert.Nil(t, finding.BreachStates[scheduler.NewJobRunKey("job-x", runHealthy.ScheduledAt)])
+		assert.Len(t, finding.BreachStates, 2)
 		if assert.Len(t, finding.Origins, 1) {
 			assert.Equal(t, day(21, 10), finding.Origins[0].JobRun.ScheduledAt)
 		}
-		// the legacy per-job breach state is the earliest breaching run
-		if state := finding.BreachStates["job-x"]; assert.NotNil(t, state) {
-			assert.Equal(t, day(21, 10), state.JobRun.ScheduledAt)
-		}
+		// the breaching run is keyed by its own schedule
+		assert.NotNil(t, finding.BreachStates[scheduler.NewJobRunKey("job-x", day(21, 10))])
+		assert.NotNil(t, finding.BreachStates[scheduler.NewJobRunKey("job-m", day(21, 50))])
 	})
 }
 

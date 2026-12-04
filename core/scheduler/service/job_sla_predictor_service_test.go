@@ -13,6 +13,7 @@ import (
 
 	"github.com/goto/optimus/config"
 	"github.com/goto/optimus/core/scheduler"
+	"github.com/goto/optimus/core/scheduler/rootcause"
 	"github.com/goto/optimus/core/scheduler/service"
 	"github.com/goto/optimus/core/tenant"
 )
@@ -643,7 +644,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobALineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime, // job-C is running, but not done yet
 				},
@@ -768,7 +769,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobALineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime,
 					TaskEndTime:   &jobCTaskEndTime,
@@ -932,7 +933,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime, // job-C is running, but not done yet
 				},
-				scheduler.NewJobRunKey(jobA1Lineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime, // job-C is running, but not done yet
 				},
@@ -1188,7 +1189,7 @@ func TestIdentifySLABreaches(t *testing.T) {
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobALineage.JobName, scheduledAt.Add(-25*time.Minute)): {
+				scheduler.NewJobRunKey(jobBLineage.JobName, scheduledAt.Add(-15*time.Minute)): {
 					ScheduledAt:   scheduledAt.Add(-25 * time.Minute),
 					TaskStartTime: &jobCTaskStartTime,
 					TaskEndTime:   &jobCTaskEndTime,
@@ -1293,7 +1294,7 @@ func TestIdentifySLABreaches_AsymmetricCases(t *testing.T) {
 				ScheduleInterval: interval,
 				IsEnabled:        true,
 				RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-					scheduler.NewJobRunKey("job-A", run.ScheduledAt): run,
+					scheduler.NewJobRunKey(name, run.ScheduledAt): run,
 				},
 				Upstreams: []*scheduler.JobLineageSummary{},
 			}
@@ -1305,6 +1306,18 @@ func TestIdentifySLABreaches_AsymmetricCases(t *testing.T) {
 		c.Upstreams = []*scheduler.JobLineageSummary{f}
 		f.Upstreams = []*scheduler.JobLineageSummary{d}
 		d.Upstreams = []*scheduler.JobLineageSummary{e}
+		// link each upstream under its downstream run key (resolver style) so per-run SLA
+		// propagation follows the same edges the production lineage carries
+		link := func(downstream *scheduler.JobLineageSummary, upstreams ...*scheduler.JobLineageSummary) {
+			for _, up := range upstreams {
+				up.AddRun(scheduler.NewJobRunKey(downstream.JobName, up.TargetRun().ScheduledAt), up.TargetRun())
+			}
+		}
+		link(a, b, c)
+		link(b, d)
+		link(c, f)
+		link(f, d)
+		link(d, e)
 		return a
 	}
 
@@ -1499,7 +1512,7 @@ func TestIdentifySLABreach(t *testing.T) {
 		}
 		jobNames := []scheduler.JobName{"job-A", "job-B", "job-C"}
 
-		jobTargetLineageMap := generateLineageWithSLAStates(slaPredictorService, durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: 1.0}, targetSLA)
+		jobTargetLineageMap := generateLineageWithSLAStates(durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: 1.0}, targetSLA)
 
 		jobTargetLineage := jobTargetLineageMap["job-A"]
 
@@ -1530,18 +1543,18 @@ func TestIdentifySLABreach(t *testing.T) {
 		}
 		jobNames := []scheduler.JobName{"job-A", "job-B", "job-C"}
 
-		jobTargetLineageMap := generateLineageWithSLAStates(slaPredictorService, durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: 1.0}, targetSLA)
+		jobTargetLineageMap := generateLineageWithSLAStates(durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: 1.0}, targetSLA)
 
 		jobTargetLineage := jobTargetLineageMap["job-A"]
 
 		jobTargetLineageMap["job-A"].TargetRun().TaskStartTime = nil
 		jobTargetLineageMap["job-A"].TargetRun().TaskEndTime = nil
 		jobTargetLineageMap["job-A"].TargetRun().JobEndTime = nil
-		jobTargetLineageMap["job-B"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).TaskStartTime = nil
-		jobTargetLineageMap["job-B"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-B"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).JobEndTime = nil
-		jobTargetLineageMap["job-C"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-C"].GetRunForDownstream(scheduler.NewJobRunKey("job-A", time.Time{})).JobEndTime = nil
+		jobTargetLineageMap["job-B"].TargetRun().TaskStartTime = nil
+		jobTargetLineageMap["job-B"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-B"].TargetRun().JobEndTime = nil
+		jobTargetLineageMap["job-C"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-C"].TargetRun().JobEndTime = nil
 
 		skipJobNames := map[scheduler.JobName]bool{}
 
@@ -1567,19 +1580,19 @@ func TestIdentifySLABreach(t *testing.T) {
 			durations[jobName] = func() *time.Duration { d := 5 * time.Minute; return &d }()
 			jobNames = append(jobNames, jobName)
 		}
-		jobTargetLineageMap := generateLineageWithSLAStates(slaPredictorService, durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: damperCoeff}, targetSLA)
+		jobTargetLineageMap := generateLineageWithSLAStates(durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: damperCoeff}, targetSLA)
 
 		jobTargetLineage := jobTargetLineageMap["job-1"]
 		// job-1 .. job-17 are not started yet
 		for i := 1; i < 18; i++ {
 			jobName := scheduler.JobName(fmt.Sprintf("job-%d", i))
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskStartTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskStartTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().JobEndTime = nil
 		}
 		// job-18 is running late
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().JobEndTime = nil
 
 		skipJobNames := map[scheduler.JobName]bool{}
 
@@ -1605,19 +1618,19 @@ func TestIdentifySLABreach(t *testing.T) {
 			durations[jobName] = func() *time.Duration { d := 5 * time.Minute; return &d }()
 			jobNames = append(jobNames, jobName)
 		}
-		jobTargetLineageMap := generateLineageWithSLAStates(slaPredictorService, durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: damperCoeff}, targetSLA)
+		jobTargetLineageMap := generateLineageWithSLAStates(durations, jobNames, referenceTime, scheduler.DamperFactor{Alpha: damperCoeff}, targetSLA)
 
 		jobTargetLineage := jobTargetLineageMap["job-1"]
 		// job-1 .. job-17 are not started yet
 		for i := 1; i < 18; i++ {
 			jobName := scheduler.JobName(fmt.Sprintf("job-%d", i))
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskStartTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-			jobTargetLineageMap[jobName].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskStartTime = nil
+			jobTargetLineageMap[jobName].TargetRun().TaskEndTime = nil
+			jobTargetLineageMap[jobName].TargetRun().JobEndTime = nil
 		}
 		// job-18 is running late
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).TaskEndTime = nil
-		jobTargetLineageMap["job-18"].GetRunForDownstream(scheduler.NewJobRunKey("job-1", time.Time{})).JobEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().TaskEndTime = nil
+		jobTargetLineageMap["job-18"].TargetRun().JobEndTime = nil
 
 		skipJobNames := map[scheduler.JobName]bool{}
 
@@ -1656,7 +1669,7 @@ func TestIdentifySLABreach(t *testing.T) {
 			JobName:   "job-C",
 			IsEnabled: true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey("job-A", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobCStartTime},
+				scheduler.NewJobRunKey("job-B", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobCStartTime},
 			},
 			Upstreams: []*scheduler.JobLineageSummary{},
 		}
@@ -1719,7 +1732,7 @@ func TestIdentifySLABreach(t *testing.T) {
 			JobName:   "job-D",
 			IsEnabled: true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey("job-A", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobDStartTime},
+				scheduler.NewJobRunKey("job-C", referenceTime): {ScheduledAt: referenceTime, TaskStartTime: &jobDStartTime},
 			},
 			Upstreams: []*scheduler.JobLineageSummary{},
 		}
@@ -1755,190 +1768,7 @@ func TestIdentifySLABreach(t *testing.T) {
 	})
 }
 
-func TestCalculateInferredSLAs(t *testing.T) {
-	l := log.NewNoop()
-	svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{}, config.RootCauseConfig{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-
-	base := time.Date(2026, 7, 3, 10, 0, 0, 0, time.UTC)
-
-	node := func(name scheduler.JobName, scheduledAt *time.Time, upstreams ...*scheduler.JobLineageSummary) *scheduler.JobLineageSummary {
-		if scheduledAt != nil {
-			return &scheduler.JobLineageSummary{JobName: name, Upstreams: upstreams, RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(name, *scheduledAt): {ScheduledAt: *scheduledAt},
-			}}
-		}
-
-		return &scheduler.JobLineageSummary{JobName: name, Upstreams: upstreams}
-	}
-
-	t.Run("single target node with no upstreams", func(t *testing.T) {
-		a := node("job-A", &base)
-		gotSLAs, gotPath := svc.CalculateInferredSLAs(a, map[scheduler.JobName]*time.Duration{"job-A": dur(20 * time.Minute)}, &base, scheduler.DamperFactor{Alpha: 1.0})
-
-		assert.Equal(t, base, *gotSLAs["job-A"])
-		assert.Len(t, gotSLAs, 1)
-		assert.Empty(t, gotPath.Pred)
-		assert.Equal(t, map[scheduler.JobName]int{"job-A": 0}, gotPath.Level)
-	})
-
-	t.Run("linear chain damper=1.0 propagates full duration at each hop", func(t *testing.T) {
-		// topology: A -> B -> C
-		// S(B) = base - dur_A*1.0 = base-20m   (level 1)
-		// S(C) = base-20m - dur_B*1.0 = base-35m (level 2)
-		c := node("job-C", &base)
-		b := node("job-B", &base, c)
-		a := node("job-A", &base, b)
-		durations := map[scheduler.JobName]*time.Duration{
-			"job-A": dur(20 * time.Minute),
-			"job-B": dur(15 * time.Minute),
-			"job-C": dur(10 * time.Minute),
-		}
-		gotSLAs, gotPath := svc.CalculateInferredSLAs(a, durations, &base, scheduler.DamperFactor{Alpha: 1.0})
-
-		assert.Equal(t, base, *gotSLAs["job-A"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-B"])
-		assert.Equal(t, base.Add(-35*time.Minute), *gotSLAs["job-C"])
-		assert.Equal(t, map[scheduler.JobName]scheduler.JobName{"job-B": "job-A", "job-C": "job-B"}, gotPath.Pred)
-		assert.Equal(t, map[scheduler.JobName]int{"job-A": 0, "job-B": 1, "job-C": 2}, gotPath.Level)
-	})
-
-	t.Run("linear chain damper=0.5 attenuates duration at each level", func(t *testing.T) {
-		// topology: A -> B -> C, alpha=0.5
-		// S(B) = base - dur_A*1.0 = base-20m        (level 1, damper still 1.0 at target level)
-		// S(C) = base-20m - dur_B*0.5 = base-30m    (level 2, damper = 0.5)
-		c := node("job-C", &base)
-		b := node("job-B", &base, c)
-		a := node("job-A", &base, b)
-		durations := map[scheduler.JobName]*time.Duration{
-			"job-A": dur(20 * time.Minute),
-			"job-B": dur(20 * time.Minute),
-			"job-C": dur(20 * time.Minute),
-		}
-		gotSLAs, gotPath := svc.CalculateInferredSLAs(a, durations, &base, scheduler.DamperFactor{Alpha: 0.5})
-
-		assert.Equal(t, base, *gotSLAs["job-A"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-B"])
-		assert.Equal(t, base.Add(-30*time.Minute), *gotSLAs["job-C"])
-		assert.Equal(t, map[scheduler.JobName]scheduler.JobName{"job-B": "job-A", "job-C": "job-B"}, gotPath.Pred)
-		assert.Equal(t, map[scheduler.JobName]int{"job-A": 0, "job-B": 1, "job-C": 2}, gotPath.Level)
-	})
-
-	t.Run("simple diamond: shared node gets the tightest inferred SLA", func(t *testing.T) {
-		// topology: A -> {B, C}, both B and C -> D
-		// dur_A=20m, dur_B=5m, dur_C=15m, damper=1.0
-		// Via B (processed first in BFS): S(D) = base-20m - 5m  = base-25m
-		// Via C (processed second):       S(D) = base-20m - 15m = base-35m  <- tighter, wins
-		// winningPred[D] = C, winningLevel[D] = 2
-		d := node("job-D", &base)
-		b := node("job-B", &base, d)
-		c := node("job-C", &base, d)
-		a := node("job-A", &base, b, c)
-		durations := map[scheduler.JobName]*time.Duration{
-			"job-A": dur(20 * time.Minute),
-			"job-B": dur(5 * time.Minute),
-			"job-C": dur(15 * time.Minute),
-			"job-D": dur(10 * time.Minute),
-		}
-		gotSLAs, gotPath := svc.CalculateInferredSLAs(a, durations, &base, scheduler.DamperFactor{Alpha: 1.0})
-
-		assert.Equal(t, base, *gotSLAs["job-A"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-B"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-C"])
-		assert.Equal(t, base.Add(-35*time.Minute), *gotSLAs["job-D"])
-		assert.Equal(t, map[scheduler.JobName]scheduler.JobName{"job-B": "job-A", "job-C": "job-A", "job-D": "job-C"}, gotPath.Pred)
-		assert.Equal(t, map[scheduler.JobName]int{"job-A": 0, "job-B": 1, "job-C": 1, "job-D": 2}, gotPath.Level)
-	})
-
-	t.Run("asymmetric diamond: shared node anchored to the longest (bottleneck) path", func(t *testing.T) {
-		// topology: A->{B,C}, B->D, C->F, F->D, D->E   (same as the breach detection suite)
-		// dur: A=20m, B=15m, C=15m, F=10m, D=10m, E=5m, damper=1.0
-		//
-		// Paths to D:
-		//   via B (level 2): S(D) = base-20m - 15m = base-35m
-		//   via C-F (level 3): S(D) = base-35m - 10m = base-45m  <- tighter, wins
-		// winningPred[D]=F, winningLevel[D]=3
-		// S(E) = base-45m - 10m = base-55m, winningPred[E]=D, winningLevel[E]=4
-		e := node("job-E", &base)
-		d := node("job-D", &base, e)
-		f := node("job-F", &base, d)
-		b := node("job-B", &base, d)
-		c := node("job-C", &base, f)
-		a := node("job-A", &base, b, c)
-		durations := map[scheduler.JobName]*time.Duration{
-			"job-A": dur(20 * time.Minute),
-			"job-B": dur(15 * time.Minute),
-			"job-C": dur(15 * time.Minute),
-			"job-F": dur(10 * time.Minute),
-			"job-D": dur(10 * time.Minute),
-			"job-E": dur(5 * time.Minute),
-		}
-		gotSLAs, gotPath := svc.CalculateInferredSLAs(a, durations, &base, scheduler.DamperFactor{Alpha: 1.0})
-
-		assert.Equal(t, base, *gotSLAs["job-A"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-B"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-C"])
-		assert.Equal(t, base.Add(-35*time.Minute), *gotSLAs["job-F"])
-		assert.Equal(t, base.Add(-45*time.Minute), *gotSLAs["job-D"])
-		assert.Equal(t, base.Add(-55*time.Minute), *gotSLAs["job-E"])
-		assert.Equal(t, map[scheduler.JobName]scheduler.JobName{
-			"job-B": "job-A",
-			"job-C": "job-A",
-			"job-F": "job-C",
-			"job-D": "job-F",
-			"job-E": "job-D",
-		}, gotPath.Pred)
-		assert.Equal(t, map[scheduler.JobName]int{
-			"job-A": 0, "job-B": 1, "job-C": 1, "job-F": 2, "job-D": 3, "job-E": 4,
-		}, gotPath.Level)
-	})
-
-	t.Run("job with missing duration stops propagation to its upstreams", func(t *testing.T) {
-		// topology: A -> B -> C; B has no duration entry
-		// S(B) = base-20m (A propagates to B), but B is skipped so C gets no SLA
-		c := node("job-C", &base)
-		b := node("job-B", &base, c)
-		a := node("job-A", &base, b)
-		durations := map[scheduler.JobName]*time.Duration{
-			"job-A": dur(20 * time.Minute),
-			// job-B intentionally missing
-			"job-C": dur(10 * time.Minute),
-		}
-		gotSLAs, gotPath := svc.CalculateInferredSLAs(a, durations, &base, scheduler.DamperFactor{Alpha: 1.0})
-
-		assert.Equal(t, base, *gotSLAs["job-A"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-B"])
-		assert.Nil(t, gotSLAs["job-C"])
-		assert.Equal(t, map[scheduler.JobName]scheduler.JobName{"job-B": "job-A"}, gotPath.Pred)
-		assert.Equal(t, map[scheduler.JobName]int{"job-A": 0, "job-B": 1}, gotPath.Level)
-	})
-
-	t.Run("upstream job with missing job runs should not calculate inferred SLA", func(t *testing.T) {
-		// topology: A -> B -> C -> D, C does not have any associated job runs w.r.t job B dependency
-		// S(C) is empty , then S(D) is empty also
-		d := node("job-D", nil)
-		c := node("job-C", nil, d)
-		b := node("job-B", &base, c)
-		a := node("job-A", &base, b)
-
-		durations := map[scheduler.JobName]*time.Duration{
-			"job-A": dur(20 * time.Minute),
-			"job-B": dur(15 * time.Minute),
-			"job-C": dur(10 * time.Minute),
-			"job-D": dur(5 * time.Minute),
-		}
-
-		gotSLAs, gotPath := svc.CalculateInferredSLAs(a, durations, &base, scheduler.DamperFactor{Alpha: 1.0})
-
-		assert.Equal(t, base, *gotSLAs["job-A"])
-		assert.Equal(t, base.Add(-20*time.Minute), *gotSLAs["job-B"])
-		assert.Nil(t, gotSLAs["job-C"])
-		assert.Nil(t, gotSLAs["job-D"])
-		assert.Equal(t, map[scheduler.JobName]scheduler.JobName{"job-B": "job-A"}, gotPath.Pred)
-		assert.Equal(t, map[scheduler.JobName]int{"job-A": 0, "job-B": 1}, gotPath.Level)
-	})
-}
-
-func generateLineageWithSLAStates(slaPredictorService *service.JobSLAPredictorService, jobDurations map[scheduler.JobName]*time.Duration, jobNamePath []scheduler.JobName, referenceTime time.Time, damperFactor scheduler.DamperFactor, targetSLA time.Time) map[scheduler.JobName]*scheduler.JobLineageSummary {
+func generateLineageWithSLAStates(jobDurations map[scheduler.JobName]*time.Duration, jobNamePath []scheduler.JobName, referenceTime time.Time, damperFactor scheduler.DamperFactor, targetSLA time.Time) map[scheduler.JobName]*scheduler.JobLineageSummary {
 	// get hour from now for simulation purpose, we set scheduledAt to be now
 	scheduledAt := referenceTime.Add(1 * time.Minute).Truncate(time.Minute)
 	interval := fmt.Sprintf("%d %d * * *", scheduledAt.Minute(), scheduledAt.Hour()) // daily
@@ -1952,7 +1782,8 @@ func generateLineageWithSLAStates(slaPredictorService *service.JobSLAPredictorSe
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey(jobNameTarget, scheduledAt): {
+				// the node's own run, keyed by itself; upstream links are added below
+				scheduler.NewJobRunKey(jobName, scheduledAt): {
 					ScheduledAt: scheduledAt,
 				},
 			},
@@ -1970,19 +1801,23 @@ func generateLineageWithSLAStates(slaPredictorService *service.JobSLAPredictorSe
 		upstreamJobLineage := jobTargetLineageMap[upstreamJobName]
 
 		currentJobLineage.Upstreams = []*scheduler.JobLineageSummary{upstreamJobLineage}
+		// the upstream carries, under the downstream's run key, the run the downstream
+		// depends on (resolver style) so per-run SLA propagation follows the real edges
+		upstreamJobLineage.AddRun(scheduler.NewJobRunKey(currentJobName, scheduledAt), upstreamJobLineage.TargetRun())
 	}
 
-	slaStates, _ := slaPredictorService.CalculateInferredSLAs(jobTargetLineageMap[jobNameTarget], jobDurations, &targetSLA, damperFactor)
+	identifier := rootcause.NewIdentifier(log.NewNoop(), nil, nil, nil, rootcause.IdentifierConfig{})
+	runSLAs := identifier.CalculateRunSLAs(jobTargetLineageMap[jobNameTarget], jobDurations, &targetSLA, damperFactor)
 
 	for _, jobName := range jobNamePath {
-		currentInferredSLA := slaStates[jobName]
+		currentInferredSLA := runSLAForJob(runSLAs, jobName)
 		currentEstimatedDuration := jobDurations[jobName]
 
 		taskStartTime := currentInferredSLA.Add(-*currentEstimatedDuration).Add(-1 * time.Minute) // started 1 min earlier than must start time
 		taskEndTime := currentInferredSLA.Add(-1 * time.Minute)                                   // ended 1 min earlier than inferred SLA
 
 		jobLineage := jobTargetLineageMap[jobName]
-		jobRunSummary := jobLineage.GetRunForDownstream(scheduler.NewJobRunKey(jobNameTarget, time.Time{}))
+		jobRunSummary := jobLineage.TargetRun()
 		jobRunSummary.TaskStartTime = &taskStartTime
 		jobRunSummary.TaskEndTime = &taskEndTime
 		jobRunSummary.JobEndTime = &taskEndTime
@@ -2307,4 +2142,14 @@ func NewScheduledChangeGetter(t interface {
 	t.Cleanup(func() { mock.AssertExpectations(t) })
 
 	return mock
+}
+
+// runSLAForJob returns the inferred SLA of the job's run in a single-run lineage.
+func runSLAForJob(runSLAs map[scheduler.JobRunKey]*rootcause.RunSLA, jobName scheduler.JobName) time.Time {
+	for _, runSLA := range runSLAs {
+		if runSLA.Key.JobName == jobName {
+			return runSLA.InferredSLA
+		}
+	}
+	return time.Time{}
 }

@@ -29,13 +29,20 @@ func TestIdentifier_FindInferredBreaches(t *testing.T) {
 	identifier := rootcause.NewIdentifier(log.NewNoop(), fakeScheduledChangeGetter{}, nil, []string{"dex"}, rootcause.IdentifierConfig{})
 
 	node := func(jobName string, enabled bool, runs map[scheduler.JobRunKey]*scheduler.JobRunSummary, upstreams ...*scheduler.JobLineageSummary) *scheduler.JobLineageSummary {
-		return &scheduler.JobLineageSummary{
+		n := &scheduler.JobLineageSummary{
 			JobName:          scheduler.JobName(jobName),
 			IsEnabled:        enabled,
 			Tenant:           tnnt,
 			Upstreams:        upstreams,
 			RunsByDownstream: runs,
 		}
+		// link each upstream the way the resolver does: the upstream carries, under the
+		// downstream's run key, the run the downstream depends on
+		for _, upstream := range upstreams {
+			upstreamRun := upstream.TargetRun()
+			upstream.AddRun(scheduler.NewJobRunKey(scheduler.JobName(jobName), upstreamRun.ScheduledAt), upstreamRun)
+		}
+		return n
 	}
 	run := func(jobName string) *scheduler.JobRunSummary {
 		return &scheduler.JobRunSummary{
@@ -71,8 +78,8 @@ func TestIdentifier_FindInferredBreaches(t *testing.T) {
 			assert.Equal(t, scheduler.JobName("job-B"), finding.OriginPaths[0][1].JobName)
 			assert.Equal(t, scheduler.JobName("job-C"), finding.OriginPaths[0][2].JobName)
 		}
-		assert.Equal(t, scheduler.JobName("job-B"), finding.Bottleneck.Pred[scheduler.JobName("job-C")])
-		assert.NotNil(t, finding.SLAStates[scheduler.JobName("job-B")].InferredSLA)
+		assert.Equal(t, scheduler.JobName("job-B"), finding.RunSLAs[scheduler.NewJobRunKey("job-C", scheduledAt)].Pred.JobName)
+		assert.NotNil(t, finding.RunSLAs[scheduler.NewJobRunKey("job-B", scheduledAt)].InferredSLA)
 	})
 
 	t.Run("collapses a diamond to the shared breach origin", func(t *testing.T) {
@@ -184,10 +191,13 @@ func TestIdentifier_FindInferredBreaches_EarlyBreach(t *testing.T) {
 				Tenant:           tnnt,
 				RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{scheduler.NewJobRunKey(scheduler.JobName(name), scheduledAt): jobRun},
 			}
-			if upstream != nil {
-				summary.Upstreams = []*scheduler.JobLineageSummary{upstream}
-			}
-			return summary
+		if upstream != nil {
+			summary.Upstreams = []*scheduler.JobLineageSummary{upstream}
+			// link the upstream the way the resolver does: it carries, under the downstream's
+			// run key, the upstream run the downstream depends on
+			upstream.AddRun(scheduler.NewJobRunKey(scheduler.JobName(name), jobRun.ScheduledAt), upstream.TargetRun())
+		}
+		return summary
 		}
 		nodeC := node("job-C", nil, runC)
 		nodeB := node("job-B", nodeC, notStarted("job-B"))
@@ -288,3 +298,162 @@ func TestIdentifier_FindInferredBreaches_EarlyBreach(t *testing.T) {
 		}
 	})
 }
+
+// TestIdentifier_FindInferredBreaches_PerRun covers the per-run breach evaluation: a job
+// reached at two runs keeps one SLA per run, and only the run whose OWN deadline is
+// exhausted is flagged.
+func TestIdentifier_FindInferredBreaches_PerRun(t *testing.T) {
+	tnnt, err := tenant.NewTenant("project-a", "team-a")
+	assert.NoError(t, err)
+
+	day := func(hour, minute int) time.Time {
+		return time.Date(2026, 9, 10, hour, minute, 0, 0, time.UTC)
+	}
+	dur := func(d time.Duration) *time.Duration { return &d }
+	damper := scheduler.DamperFactor{Method: scheduler.DamperFactorMethodConstant, BaseValue: 1.0}
+	identifier := rootcause.NewIdentifier(log.NewNoop(), fakeScheduledChangeGetter{}, nil, []string{"dex"}, rootcause.IdentifierConfig{})
+
+	t.Run("a run reached through a short path is not judged by the long path's deadline", func(t *testing.T) {
+		// The production incident shape. Target T (SLA 00:00 next day) is fed by X directly
+		// (X run 22:10) and through M with a 90m estimate (X run 21:10). The old per-job SLA
+		// collapsed X to the long path's 22:20 deadline and flagged the 22:10 run NOT_STARTED
+		// at reference 22:12 even though its own budget runs to 23:40.
+		referenceTime := day(22, 12)
+		targetSLA := day(24, 0)
+
+		runXShort := &scheduler.JobRunSummary{JobName: "job-x", ScheduledAt: day(22, 10)} // future run, own budget till 23:40
+		runXLong := &scheduler.JobRunSummary{JobName: "job-x", ScheduledAt: day(21, 10)}  // never started
+		runM := &scheduler.JobRunSummary{JobName: "job-m", ScheduledAt: day(21, 50)}
+		runT := &scheduler.JobRunSummary{JobName: "job-t", ScheduledAt: day(22, 0)}
+
+		xNode := &scheduler.JobLineageSummary{
+			JobName:   "job-x",
+			IsEnabled: true,
+			Tenant:    tnnt,
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-t", runT.ScheduledAt): runXShort,
+				scheduler.NewJobRunKey("job-m", runM.ScheduledAt): runXLong,
+			},
+		}
+		nodeM := &scheduler.JobLineageSummary{
+			JobName:   "job-m",
+			IsEnabled: true,
+			Tenant:    tnnt,
+			Upstreams: []*scheduler.JobLineageSummary{xNode},
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-t", runT.ScheduledAt): runM,
+			},
+		}
+		target := &scheduler.JobLineageSummary{
+			JobName:   "job-t",
+			IsEnabled: true,
+			Tenant:    tnnt,
+			Upstreams: []*scheduler.JobLineageSummary{xNode, nodeM},
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-t", runT.ScheduledAt): runT,
+			},
+		}
+
+		durations := map[scheduler.JobName]*time.Duration{
+			"job-t": dur(10 * time.Minute),
+			"job-m": dur(90 * time.Minute),
+			"job-x": dur(10 * time.Minute),
+		}
+
+		finding := identifier.FindInferredBreaches(context.Background(), target, durations, nil, &targetSLA, nil, damper, referenceTime, rootcause.EarlyBreachConfig{})
+
+		// per-run SLAs are distinct
+		shortSLA := finding.RunSLAs[scheduler.NewJobRunKey("job-x", runXShort.ScheduledAt)]
+		if assert.NotNil(t, shortSLA) {
+			assert.Equal(t, targetSLA.Add(-10*time.Minute), shortSLA.InferredSLA,
+				"the direct-edge run keeps its own, looser deadline")
+			assert.Equal(t, 1, shortSLA.Level)
+		}
+		longSLA := finding.RunSLAs[scheduler.NewJobRunKey("job-x", runXLong.ScheduledAt)]
+		if assert.NotNil(t, longSLA) {
+			assert.Equal(t, targetSLA.Add(-100*time.Minute), longSLA.InferredSLA)
+			assert.Equal(t, 2, longSLA.Level)
+		}
+
+		// only the long-path run breaches, with an SLA later than its own schedule
+		if assert.Len(t, finding.Origins, 1) {
+			origin := finding.Origins[0]
+			assert.Equal(t, scheduler.JobName("job-x"), origin.JobName)
+			assert.Equal(t, day(21, 10), origin.JobRun.ScheduledAt)
+			assert.Equal(t, scheduler.SLABreachCauseNotStarted, origin.Status)
+			assert.NotNil(t, origin.InferredSLA)
+			assert.False(t, origin.InferredSLA.Before(origin.JobRun.ScheduledAt),
+				"the origin's inferred SLA must not be earlier than its own schedule")
+		}
+		// the future short-path run is not flagged
+		assert.Nil(t, finding.BreachStates[scheduler.NewJobRunKey("job-x", runXShort.ScheduledAt)])
+
+		// the run-keyed breach state is the long-path run alone
+		assert.Len(t, finding.RunSLAs, 4)
+		assert.Len(t, finding.BreachStates, 1)
+	})
+
+	t.Run("only the breaching run of a job counts as an origin", func(t *testing.T) {
+		// T <- {X, M}, M <- X: X is reached at a healthy run (finished well before its own
+		// deadline, via the direct edge) and at a breaching run (never started, via M). Only
+		// the breaching run is flagged; M is not an origin because its upstream run breaches.
+		referenceTime := day(22, 12)
+		targetSLA := day(24, 0)
+
+		runHealthy := &scheduler.JobRunSummary{
+			JobName: "job-x", ScheduledAt: day(22, 10),
+			TaskStartTime: ptrTime(day(22, 11)), TaskEndTime: ptrTime(day(22, 15)), JobEndTime: ptrTime(day(22, 15)),
+		}
+		runBreaching := &scheduler.JobRunSummary{JobName: "job-x", ScheduledAt: day(21, 10)} // never started
+		runM := &scheduler.JobRunSummary{JobName: "job-m", ScheduledAt: day(21, 50)}         // never started
+		runT := &scheduler.JobRunSummary{JobName: "job-t", ScheduledAt: day(22, 0)}
+
+		xNode := &scheduler.JobLineageSummary{
+			JobName:   "job-x",
+			IsEnabled: true,
+			Tenant:    tnnt,
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-t", runT.ScheduledAt): runHealthy,
+				scheduler.NewJobRunKey("job-m", runM.ScheduledAt): runBreaching,
+			},
+		}
+		nodeM := &scheduler.JobLineageSummary{
+			JobName:   "job-m",
+			IsEnabled: true,
+			Tenant:    tnnt,
+			Upstreams: []*scheduler.JobLineageSummary{xNode},
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-t", runT.ScheduledAt): runM,
+			},
+		}
+		target := &scheduler.JobLineageSummary{
+			JobName:   "job-t",
+			IsEnabled: true,
+			Tenant:    tnnt,
+			Upstreams: []*scheduler.JobLineageSummary{xNode, nodeM},
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-t", runT.ScheduledAt): runT,
+			},
+		}
+
+		durations := map[scheduler.JobName]*time.Duration{
+			"job-t": dur(10 * time.Minute),
+			"job-m": dur(110 * time.Minute), // pushes X's long-path SLA to 22:00, past ref
+			"job-x": dur(10 * time.Minute),
+		}
+
+		finding := identifier.FindInferredBreaches(context.Background(), target, durations, nil, &targetSLA, nil, damper, referenceTime, rootcause.EarlyBreachConfig{})
+
+		// the healthy run is not flagged; only X@21:10 and M breach
+		assert.Nil(t, finding.BreachStates[scheduler.NewJobRunKey("job-x", runHealthy.ScheduledAt)])
+		assert.Len(t, finding.BreachStates, 2)
+		if assert.Len(t, finding.Origins, 1) {
+			assert.Equal(t, day(21, 10), finding.Origins[0].JobRun.ScheduledAt)
+		}
+		// the breaching run is keyed by its own schedule
+		assert.NotNil(t, finding.BreachStates[scheduler.NewJobRunKey("job-x", day(21, 10))])
+		assert.NotNil(t, finding.BreachStates[scheduler.NewJobRunKey("job-m", day(21, 50))])
+	})
+}
+
+func ptrTime(t time.Time) *time.Time { return &t }

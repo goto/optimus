@@ -84,7 +84,7 @@ func TestIdentifySLABreachesBatch(t *testing.T) {
 			ScheduleInterval: interval,
 			IsEnabled:        true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey("job-A", scheduledAt.Add(-25*time.Minute)): {ScheduledAt: scheduledAt.Add(-25 * time.Minute), TaskStartTime: &jobCTaskStartTime},
+				scheduler.NewJobRunKey("job-B", scheduledAt.Add(-15*time.Minute)): {ScheduledAt: scheduledAt.Add(-25 * time.Minute), TaskStartTime: &jobCTaskStartTime},
 			},
 		}
 		jobALineage.Upstreams = []*scheduler.JobLineageSummary{jobBLineage}
@@ -207,7 +207,7 @@ func TestIdentifySLABreachesBatchImpactedJobDedup(t *testing.T) {
 		jobCLineage := &scheduler.JobLineageSummary{
 			JobName: "job-C", Tenant: tnnt, ScheduleInterval: interval, IsEnabled: true,
 			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
-				scheduler.NewJobRunKey("job-A", scheduledAt.Add(-25*time.Minute)): {ScheduledAt: scheduledAt.Add(-25 * time.Minute), TaskStartTime: &jobCTaskStartTime},
+				scheduler.NewJobRunKey("job-B", scheduledAt.Add(-15*time.Minute)): {ScheduledAt: scheduledAt.Add(-25 * time.Minute), TaskStartTime: &jobCTaskStartTime},
 			},
 		}
 		jobALineage.Upstreams = []*scheduler.JobLineageSummary{jobBLineage}

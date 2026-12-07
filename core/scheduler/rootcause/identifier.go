@@ -2,7 +2,6 @@ package rootcause
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/goto/salt/log"
@@ -129,7 +128,7 @@ func (i *Identifier) Identify(
 	for _, origin := range finding.Origins {
 		rootCauses = append(rootCauses, []*scheduler.JobState{origin})
 	}
-	rootCauses, breachFullPaths := i.classify(ctx, rootCauses, finding.OriginPaths, finding.NodeByName, finding.SLAStates, referenceTime)
+	rootCauses, breachFullPaths := i.classify(ctx, rootCauses, finding.OriginPaths, finding.RunSLAs, jobDurations, startOffsets, referenceTime)
 
 	// populate breachesCauses
 	breachesCauses := make(map[scheduler.JobName]*scheduler.JobState)
@@ -173,19 +172,21 @@ func (i *Identifier) Identify(
 // the reason turns out to be a relayed delay. It origins the states it is given untouched and
 // returns both path sets with the resolved causes substituted in, since a cause can be shared
 // between the two sets and can appear mid-path as well as at the end.
-func (i *Identifier) classify(ctx context.Context, rootCauses, breachFullPaths [][]*scheduler.JobState, nodeByName map[scheduler.JobName]*scheduler.JobLineageSummary, jobSLAStates map[scheduler.JobName]*scheduler.JobSLAState, referenceTime time.Time) (resolvedRootCauses, resolvedFullPaths [][]*scheduler.JobState) {
-	causes := make(map[scheduler.JobName]*scheduler.JobState, len(rootCauses))
+func (i *Identifier) classify(ctx context.Context, rootCauses, breachFullPaths [][]*scheduler.JobState, runSLAs map[scheduler.JobRunKey]*RunSLA, jobDurations, startOffsets map[scheduler.JobName]*time.Duration, referenceTime time.Time) (resolvedRootCauses, resolvedFullPaths [][]*scheduler.JobState) {
+	// causes are keyed by run: two runs of the same job can both be origins and must not
+	// overwrite each other.
+	causes := make(map[scheduler.JobRunKey]*scheduler.JobState, len(rootCauses))
 	for _, path := range rootCauses {
 		if len(path) == 0 {
 			continue
 		}
 		state := path[len(path)-1]
-		causes[state.JobName] = state
+		causes[scheduler.NewJobRunKey(state.JobName, state.JobRun.ScheduledAt)] = state
 	}
 
 	pending := i.pendingSensors(ctx, causes)
 	classifiedByRawState := make(map[*scheduler.JobState]*scheduler.JobState, len(causes))
-	for jobName, state := range causes {
+	for _, state := range causes {
 		key := JobRunKey{Project: state.Tenant.ProjectName(), JobName: state.JobName, ScheduledAt: state.JobRun.ScheduledAt}
 		explanations := i.explanationsFor(*state, pending[key.String()], referenceTime)
 		pool := make([]*scheduler.JobState, 0, len(explanations)+i.maxRootCauseClimb)
@@ -198,9 +199,11 @@ func (i *Identifier) classify(ctx context.Context, rootCauses, breachFullPaths [
 			}
 		}
 		if startedLate || state.Status == scheduler.SLABreachCauseNotStarted {
-			upstreams := i.escalate(ctx, *state, nodeByName[jobName], jobSLAStates, referenceTime)
-			for idx := range upstreams {
-				pool = append(pool, &upstreams[idx])
+			if runSLA := runSLAs[scheduler.NewJobRunKey(state.JobName, state.JobRun.ScheduledAt)]; runSLA != nil {
+				upstreams := i.escalate(ctx, *state, runSLA.Node, runSLAs, jobDurations, startOffsets, referenceTime)
+				for idx := range upstreams {
+					pool = append(pool, &upstreams[idx])
+				}
 			}
 		}
 
@@ -287,7 +290,7 @@ func applyClassifiedCauses(paths [][]*scheduler.JobState, classifiedByRawState m
 // escalate climbs from a STARTED_LATE job toward the gating upstream, scoring every matching
 // reason on each hop. It returns all abnormal explanations found on the climb (not only the
 // first) so the caller can pick the max induced delay.
-func (i *Identifier) escalate(ctx context.Context, state scheduler.JobState, node *scheduler.JobLineageSummary, jobSLAStates map[scheduler.JobName]*scheduler.JobSLAState, referenceTime time.Time) []scheduler.JobState {
+func (i *Identifier) escalate(ctx context.Context, state scheduler.JobState, node *scheduler.JobLineageSummary, runSLAs map[scheduler.JobRunKey]*RunSLA, jobDurations, startOffsets map[scheduler.JobName]*time.Duration, referenceTime time.Time) []scheduler.JobState {
 	visited := map[scheduler.JobName]bool{state.JobName: true}
 	current := node
 	level := state.RelativeLevel
@@ -302,15 +305,20 @@ func (i *Identifier) escalate(ctx context.Context, state scheduler.JobState, nod
 		if upstream == nil || run == nil {
 			return found
 		}
-		slaState := jobSLAStates[upstream.JobName]
-		if slaState == nil {
+		hopRunSLA := runSLAs[scheduler.NewJobRunKey(upstream.JobName, run.ScheduledAt)]
+		if hopRunSLA == nil {
 			return found
 		}
 		visited[upstream.JobName] = true
 		downstream = scheduler.NewJobRunKey(upstream.JobName, run.ScheduledAt)
 
+		hopSLA := hopRunSLA.InferredSLA
 		candidateState := scheduler.JobState{
-			JobSLAState:   *slaState,
+			JobSLAState: scheduler.JobSLAState{
+				EstimatedDuration:     jobDurations[upstream.JobName],
+				InferredSLA:           &hopSLA,
+				HistoricalStartOffset: startOffsets[upstream.JobName],
+			},
 			JobName:       upstream.JobName,
 			JobRun:        *run,
 			Tenant:        upstream.Tenant,
@@ -393,7 +401,7 @@ func (i *Identifier) pendingSensorsFor(ctx context.Context, jobName scheduler.Jo
 }
 
 // Only unstarted causes can be sensor-blocked, so the query is limited to those.
-func (i *Identifier) pendingSensors(ctx context.Context, causes map[scheduler.JobName]*scheduler.JobState) map[string][]string {
+func (i *Identifier) pendingSensors(ctx context.Context, causes map[scheduler.JobRunKey]*scheduler.JobState) map[string][]string {
 	if i.pendingSensorGetter == nil {
 		return nil
 	}
@@ -413,312 +421,4 @@ func (i *Identifier) pendingSensors(ctx context.Context, causes map[scheduler.Jo
 		return nil
 	}
 	return pending
-}
-
-// BottleneckPath records, for each job in the lineage, the immediate downstream predecessor
-// and depth on the path that produced the tightest (earliest) inferred SLA.
-// Used for level reporting and bottleneck-path reconstruction during breach detection.
-type BottleneckPath struct {
-	Pred  map[scheduler.JobName]scheduler.JobName
-	Level map[scheduler.JobName]int
-}
-
-// CalculateInferredSLAs traverses bottom-up inferred-SLA calculation as a
-// by following tightest-SLA rule. A job reachable through several downstream paths (a diamond
-// in the lineage) is anchored to the earliest SLA any path implies —
-// i.e. its longest/furthest path, which is where the real bottleneck sits.
-//
-// The damper only depends on the level (alpha^level), so a (job, level) pair fully determines
-// the multiplier. Once a tighter SLA for a (job, level) is known, any looser arrival at the
-// same (job, level) can only produce looser inferred SLA and wont be considered.
-//
-// Returns:
-//   - inferredSLAs: tightest inferred SLA per job across all paths
-//   - BottleneckPath:
-//   - winningPred:  immediate downstream predecessor on the tightest path
-//   - winningLevel: depth of that tightest arrival (distance from the target)
-func (i *Identifier) CalculateInferredSLAs(jobTarget *scheduler.JobLineageSummary, jobDurations map[scheduler.JobName]*time.Duration, targetedSLA *time.Time, damperFactor scheduler.DamperFactor) (map[scheduler.JobName]*time.Time, BottleneckPath) {
-	inferredSLAs := make(map[scheduler.JobName]*time.Time)
-	bottleneck := BottleneckPath{
-		Pred:  map[scheduler.JobName]scheduler.JobName{},
-		Level: map[scheduler.JobName]int{},
-	}
-	if jobTarget == nil || targetedSLA == nil {
-		return inferredSLAs, bottleneck
-	}
-
-	lowestDamperCoeff := damperFactor.InitialDamper()
-
-	i.l.Info("damper coefficient used for inferred SLA calculation: damper_coeff=%v", damperFactor.Alpha)
-
-	// bestByNodeLevel holds the tightest inferred SLA seen for a (job, level) pair; it is the
-	// pruning key that keeps the relaxation bounded even on graphs with many overlapping paths.
-	type nodeLevel struct {
-		jobName scheduler.JobName
-		level   int
-	}
-	bestByNodeLevel := make(map[nodeLevel]time.Time)
-
-	targetSLA := *targetedSLA
-	inferredSLAs[jobTarget.JobName] = &targetSLA
-	bottleneck.Level[jobTarget.JobName] = 0
-	bestByNodeLevel[nodeLevel{jobTarget.JobName, 0}] = targetSLA
-
-	type state struct {
-		job    *scheduler.JobLineageSummary
-		level  int
-		damper float64
-		sla    time.Time
-		path   []scheduler.JobName // job names from target down to (and including) this entry
-	}
-	queue := []state{{job: jobTarget, level: 0, damper: damperFactor.InitialDamper(), sla: targetSLA, path: []scheduler.JobName{jobTarget.JobName}}}
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
-
-		duration := jobDurations[current.job.JobName]
-		if duration == nil {
-			continue
-		}
-		if current.damper < lowestDamperCoeff {
-			lowestDamperCoeff = current.damper
-		}
-
-		childSLA := current.sla.Add(-time.Duration(current.damper*float64(duration.Milliseconds())) * time.Millisecond)
-		childLevel := current.level + 1
-		childDamper := damperFactor.NextDamper(current.damper)
-
-		for _, upstreamJob := range current.job.Upstreams {
-			// do not set inferred sla from a job which has no valid job runs
-			if !upstreamJob.HasRuns() {
-				i.l.Debug("upstream job does not have associated runs to attach SLA. skipping remaining upstreams for this table: upstream=%v targetJob=%v", upstreamJob.JobName, jobTarget.JobName)
-				continue
-			}
-			// cycle guard: if the upstream already appears on the path from the target
-			// to the current entry, following it would form a back-edge.
-			cyclic := slices.Contains(current.path, upstreamJob.JobName)
-			if cyclic {
-				i.l.Warn("cycle detected in lineage, skipping upstream: upstream=%v path=%v", upstreamJob.JobName, current.path)
-				continue
-			}
-
-			key := nodeLevel{upstreamJob.JobName, childLevel}
-			if existing, ok := bestByNodeLevel[key]; ok && !childSLA.Before(existing) {
-				continue
-			}
-			bestByNodeLevel[key] = childSLA
-
-			// record the global-minimum (tightest) inferred SLA across all paths and levels
-			if best, ok := inferredSLAs[upstreamJob.JobName]; !ok || childSLA.Before(*best) {
-				sla := childSLA
-				inferredSLAs[upstreamJob.JobName] = &sla
-				bottleneck.Pred[upstreamJob.JobName] = current.job.JobName
-				bottleneck.Level[upstreamJob.JobName] = childLevel
-			}
-
-			childPath := make([]scheduler.JobName, len(current.path)+1)
-			copy(childPath, current.path)
-			childPath[len(current.path)] = upstreamJob.JobName
-			queue = append(queue, state{job: upstreamJob, level: childLevel, damper: childDamper, sla: childSLA, path: childPath})
-		}
-	}
-
-	i.l.Info("lowest damper coefficient used in inferred SLA calculation: damper_coeff=%v", lowestDamperCoeff)
-
-	return inferredSLAs, bottleneck
-}
-
-// findBreachStates flags every job that might breach its SLA based on current time and
-// inferred SLAs:
-//
-//	T(now) >= S(u|j) and the job u has not completed yet
-//	T(now) >= S(u|j) - D(u) and the job u has not started yet
-//
-// When the early config is enabled, a running job is also flagged before its inferred SLA
-// passes if its projected end lands past that SLA (see EarlyBreachConfig).
-//
-// It returns the breach states keyed by job name plus the lineage nodes visited; breach
-// causes are derived from them by breachOrigins.
-func (i *Identifier) findBreachStates(
-	ctx context.Context,
-	jobTarget *scheduler.JobLineageSummary,
-	jobSLAStates map[scheduler.JobName]*scheduler.JobSLAState,
-	bottleneck BottleneckPath,
-	skipJobNames map[scheduler.JobName]bool,
-	referenceTime time.Time,
-	early EarlyBreachConfig,
-) (
-	map[scheduler.JobName]*scheduler.JobState,
-	map[scheduler.JobName]*scheduler.JobLineageSummary,
-) {
-	jobBreachStates := make(map[scheduler.JobName]*scheduler.JobState)
-	nodeByName := make(map[scheduler.JobName]*scheduler.JobLineageSummary)
-
-	// DFS to flag breaching jobs; each unique job is evaluated once.
-	visited := make(map[scheduler.JobName]bool)
-	stack := []*scheduler.JobLineageSummary{jobTarget}
-	for len(stack) > 0 {
-		job := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if visited[job.JobName] {
-			continue
-		}
-		visited[job.JobName] = true
-		nodeByName[job.JobName] = job
-
-		if !job.IsEnabled {
-			i.l.Info("skipping job for SLA breach check as it's disabled: job=%v", job.JobName)
-			continue
-		}
-		if jobSLAStates[job.JobName] == nil || jobSLAStates[job.JobName].InferredSLA == nil || jobSLAStates[job.JobName].EstimatedDuration == nil { // less likely occur, but just in case
-			continue
-		}
-		if !job.HasRuns() {
-			i.l.Info("skipping job for SLA breach check as it has no job run associated: job=%v", job.JobName)
-			continue
-		}
-
-		if skipJobNames[job.JobName] {
-			i.l.Info("skipping job for SLA breach check as it's in the skip list: job=%v", job.JobName)
-			if job.JobName == jobTarget.JobName {
-				continue
-			}
-		} else {
-			inferredSLA := *jobSLAStates[job.JobName].InferredSLA
-			estimatedDuration := *jobSLAStates[job.JobName].EstimatedDuration
-
-			// A job reached via multiple downstream paths (a diamond) can carry more than one
-			// distinct run - one per path, since different downstream runs can imply
-			// different actual schedules for the same shared upstream. Check every run so a
-			// breach on any converging branch isn't silently dropped just because another
-			// branch's run happens to look fine.
-			runs := job.DistinctRuns()
-			if len(runs) > 1 {
-				i.l.Info("job reached at multiple runs in one lineage, checking each for breach: job=%v runs=%v", job.JobName, len(runs))
-			}
-			var state *scheduler.JobState
-			for _, jobRun := range runs {
-				if oldScheduled, err := i.scheduledChangeGetter.GetRecentScheduleChange(ctx, job.JobName, job.Tenant, jobRun.ScheduledAt); err != nil {
-					i.l.Error("failed to get recent schedule change for job, check the breach anyway: job=%v error=%v", job.JobName, err)
-				} else if oldScheduled != "" {
-					i.l.Info("skipping run for SLA breach check as it has recent schedule change: job=%v old_scheduled_at=%v new_scheduled_at=%v", job.JobName, oldScheduled, jobRun.ScheduledAt)
-					continue
-				}
-
-				// a single run can satisfy both conditions at once; condition 2 takes precedence,
-				// matching the original single-run check order.
-				var runState *scheduler.JobState
-				// condition 1: T(now)>= S(u|j) and the job u has not completed yet
-				if (referenceTime.After(inferredSLA) && jobRun.JobEndTime == nil) || (jobRun.JobEndTime != nil && jobRun.JobEndTime.After(inferredSLA)) {
-					runState = &scheduler.JobState{
-						JobSLAState:   *jobSLAStates[job.JobName],
-						JobName:       job.JobName,
-						JobRun:        *jobRun,
-						Tenant:        job.Tenant,
-						RelativeLevel: bottleneck.Level[job.JobName],
-						Status:        scheduler.SLABreachCauseRunningLate,
-					}
-				} else if projection := early.getProjection(jobRun, estimatedDuration, referenceTime); projection != nil && projection.ProjectedEnd.After(inferredSLA) {
-					// condition 1b: the job is still inside its inferred SLA, but its overrun
-					// projects an end past it, so responders get warned while there is time
-					runState = &scheduler.JobState{
-						JobSLAState:   *jobSLAStates[job.JobName],
-						JobName:       job.JobName,
-						JobRun:        *jobRun,
-						Tenant:        job.Tenant,
-						RelativeLevel: bottleneck.Level[job.JobName],
-						Status:        scheduler.SLABreachCauseRunningLate,
-						Evidence:      scheduler.RootCauseEvidence{EarlyBreach: projection},
-					}
-				}
-				// condition 2: T(now)>= S(u|j) - D(u) and the job u has not started yet
-				if referenceTime.After(inferredSLA.Add(-estimatedDuration)) && jobRun.TaskStartTime == nil {
-					runState = &scheduler.JobState{
-						JobSLAState:   *jobSLAStates[job.JobName],
-						JobName:       job.JobName,
-						JobRun:        *jobRun,
-						Tenant:        job.Tenant,
-						RelativeLevel: bottleneck.Level[job.JobName],
-						Status:        scheduler.SLABreachCauseNotStarted,
-					}
-				}
-				if runState != nil {
-					state = runState
-					break
-				}
-			}
-			if state != nil {
-				jobBreachStates[job.JobName] = state
-				i.l.Info("potential SLA breach found: job=%v inferred_sla=%v duration=%v level=%v", job.JobName, inferredSLA, jobSLAStates[job.JobName].EstimatedDuration, bottleneck.Level[job.JobName])
-				if early := state.Evidence.EarlyBreach; early != nil {
-					i.l.Info("early breach projected for running job: job=%v overrun=%v multiplier=%v projected_end=%v inferred_sla=%v reference_time=%v",
-						job.JobName, early.Overrun, early.OverrunMultiplier, early.ProjectedEnd, inferredSLA, referenceTime)
-				}
-			}
-		}
-
-		stack = append(stack, job.Upstreams...)
-	}
-
-	return jobBreachStates, nodeByName
-}
-
-// reconstructStatePath rebuilds the path from the target down to breachName by following the
-// strictest-SLA predecessor chain, returning ordered list with target job first.
-func reconstructStatePath(targetName, breachName scheduler.JobName, bottleneck BottleneckPath, jobSLAStates map[scheduler.JobName]*scheduler.JobSLAState, jobBreachStates map[scheduler.JobName]*scheduler.JobState, nodeByName map[scheduler.JobName]*scheduler.JobLineageSummary) []*scheduler.JobState {
-	// walk from the breached jobs to the target job
-	names := []scheduler.JobName{}
-	seen := make(map[scheduler.JobName]bool)
-	for cur := breachName; ; {
-		// cyclic case: break
-		if seen[cur] {
-			break
-		}
-		seen[cur] = true
-		names = append(names, cur)
-		if cur == targetName {
-			break
-		}
-		pred, ok := bottleneck.Pred[cur]
-		if !ok {
-			break
-		}
-		cur = pred
-	}
-
-	// reverse into target-first order and materialize states
-	path := make([]*scheduler.JobState, 0, len(names))
-	for i := len(names) - 1; i >= 0; i-- {
-		name := names[i]
-		if breachState, ok := jobBreachStates[name]; ok {
-			path = append(path, breachState)
-			continue
-		}
-		slaState := jobSLAStates[name]
-		if slaState == nil {
-			continue
-		}
-		plain := &scheduler.JobState{
-			JobSLAState:   *slaState,
-			JobName:       name,
-			RelativeLevel: bottleneck.Level[name],
-		}
-		if node, ok := nodeByName[name]; ok {
-			plain.Tenant = node.Tenant
-		}
-		path = append(path, plain)
-	}
-	return path
-}
-
-func populateJobSLAStates(jobDurations, startOffsets map[scheduler.JobName]*time.Duration, jobSLAsByJobName map[scheduler.JobName]*time.Time) map[scheduler.JobName]*scheduler.JobSLAState {
-	jobSLAStatesByJobName := make(map[scheduler.JobName]*scheduler.JobSLAState)
-	for jobName, inferredSLA := range jobSLAsByJobName {
-		jobSLAStatesByJobName[jobName] = &scheduler.JobSLAState{
-			EstimatedDuration:     jobDurations[jobName],
-			InferredSLA:           inferredSLA,
-			HistoricalStartOffset: startOffsets[jobName],
-		}
-	}
-	return jobSLAStatesByJobName
 }

@@ -502,6 +502,9 @@ func TestPublisher_Evaluate(t *testing.T) {
 			assert.Equal(t, scheduler.SLABreachCauseRunningLate, scheduler.SLABreachCause(origin.Status))
 			assert.Equal(t, testBaseTime.Add(30*time.Minute).UTC(), *origin.InferredSLA,
 				"the inferred deadline is when the origin was detected as breaching")
+			assert.Equal(t, testBaseTime.Add(30*time.Minute).UTC(), *origin.BreachedAt,
+				"a running-late source breaches at its inferred SLA")
+			assert.Nil(t, origin.LatestSafeStart)
 			assert.Equal(t, testBaseTime.Add(-3*time.Hour).UTC(), *origin.ScheduledAt)
 			assert.Equal(t, int(time.Hour/time.Second), *origin.EstimatedDurationSeconds)
 
@@ -1431,6 +1434,113 @@ func TestPublisher_EarlyBreachEvidence(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPublisher_BreachSourcesEarliestFirst(t *testing.T) {
+	referenceTime := testBaseTime.Add(3 * time.Hour)
+
+	// the target waits on job_a_late, which ran an hour against a one-minute
+	// baseline, so a runtime detection fires and carries the finding's breach sources
+	targetRun := makeRun("job_target", testBaseTime,
+		ptr(testBaseTime.Add(time.Hour)), nil, "running")
+	target := makeLineage("job_target", testTenant, targetRun,
+		makeLineage("job_a_late", tenantProjA, makeRun("job_a_late", testBaseTime.Add(-time.Hour),
+			ptr(testBaseTime.Add(-90*time.Minute)), ptr(testBaseTime.Add(-30*time.Minute)), "success"),
+			makeLineage("job_z_wait", tenantProjB, makeRun("job_z_wait", testBaseTime.Add(-2*time.Hour),
+				nil, nil, "not_started"))))
+
+	// job_a_late is still running past its inferred SLA (T+2h); job_z_wait never
+	// started and breaches at its latest safe start, T+15m
+	lateOrigin := &scheduler.JobState{
+		JobName: "job_a_late",
+		Tenant:  tenantProjA,
+		JobSLAState: scheduler.JobSLAState{
+			InferredSLA:       ptr(testBaseTime.Add(2 * time.Hour)),
+			EstimatedDuration: durPtr(time.Hour),
+		},
+		RelativeLevel: 1,
+		Status:        scheduler.SLABreachCauseRunningLate,
+		JobRun:        scheduler.JobRunSummary{JobName: "job_a_late", ScheduledAt: testBaseTime.Add(-time.Hour)},
+	}
+	waitOrigin := &scheduler.JobState{
+		JobName: "job_z_wait",
+		Tenant:  tenantProjB,
+		JobSLAState: scheduler.JobSLAState{
+			InferredSLA:       ptr(testBaseTime.Add(75 * time.Minute)),
+			EstimatedDuration: durPtr(time.Hour),
+		},
+		RelativeLevel: 2,
+		Status:        scheduler.SLABreachCauseNotStarted,
+		JobRun:        scheduler.JobRunSummary{JobName: "job_z_wait", ScheduledAt: testBaseTime.Add(-2 * time.Hour)},
+	}
+	targetPathState := func() *scheduler.JobState {
+		return &scheduler.JobState{JobName: "job_target", Tenant: testTenant,
+			JobSLAState: scheduler.JobSLAState{InferredSLA: ptr(testBaseTime.Add(2 * time.Hour))}}
+	}
+	finding := withRunKeys(target, &rootcause.BreachFinding{
+		// the origins are deliberately listed in job-name order, not breach order
+		Origins: []*scheduler.JobState{lateOrigin, waitOrigin},
+		OriginPaths: [][]*scheduler.JobState{
+			{targetPathState(), lateOrigin},
+			{targetPathState(), lateOrigin, waitOrigin},
+		},
+	})
+
+	detections := testPublisher().Evaluate(rootcause.TargetEvaluation{
+		Target: target,
+		HistoricalByJob: map[scheduler.JobName]time.Duration{
+			"job_a_late": time.Minute, // observed an hour: the induced delay crosses the threshold
+		},
+		ReferenceTime: referenceTime,
+		Finding:       finding,
+	})
+
+	matched := detectionsByReason(detections, scheduler.TierRuntimeDelay)
+	if assert.NotEmpty(t, matched) {
+		sources := matched[0].Reason.Evidence.BreachSources
+		if assert.Len(t, sources, 2) {
+			// the earliest breach comes first even though its job name sorts last
+			assert.Equal(t, "job_z_wait", sources[0].Job)
+			assert.Equal(t, 2, sources[0].Level)
+			assert.Equal(t, scheduler.SLABreachCauseNotStarted, scheduler.SLABreachCause(sources[0].Status))
+			assert.Equal(t, testBaseTime.Add(15*time.Minute).UTC(), *sources[0].BreachedAt,
+				"a not-started source breaches at its latest safe start")
+			assert.Equal(t, testBaseTime.Add(15*time.Minute).UTC(), *sources[0].LatestSafeStart)
+
+			assert.Equal(t, "job_a_late", sources[1].Job)
+			assert.Equal(t, 1, sources[1].Level)
+			assert.Equal(t, testBaseTime.Add(2*time.Hour).UTC(), *sources[1].BreachedAt,
+				"a running-late source breaches at its inferred SLA")
+			assert.Nil(t, sources[1].LatestSafeStart)
+
+			// each chain stays attached to its own source after the sort
+			assert.Equal(t, "job_z_wait", sources[0].Chain[0].Job)
+			assert.Equal(t, 2, sources[0].Chain[0].Level)
+			assert.Equal(t, "job_target", sources[0].Chain[len(sources[0].Chain)-1].Job)
+			assert.Equal(t, "job_a_late", sources[1].Chain[0].Job)
+			assert.Equal(t, "job_target", sources[1].Chain[len(sources[1].Chain)-1].Job)
+		}
+	}
+}
+
+func TestSortBreachSources(t *testing.T) {
+	at := func(minutes int) *time.Time {
+		at := testBaseTime.Add(time.Duration(minutes) * time.Minute)
+		return &at
+	}
+	sources := []scheduler.EvidenceBreachSource{
+		{Project: "p_a", Job: "job_b", Level: 1, BreachedAt: at(30)},
+		{Project: "p_b", Job: "job_a", Level: 3, BreachedAt: at(30)}, // same breach time, deeper level
+		{Project: "p_b", Job: "job_z", Level: 1, BreachedAt: at(15)}, // earliest breach
+		{Project: "p_a", Job: "job_c", Level: 0},                     // no derivable breach time
+	}
+
+	rootcause.SortBreachSourcesForTest(sources)
+
+	assert.Equal(t, "job_z", sources[0].Job, "earliest breach first")
+	assert.Equal(t, "job_a", sources[1].Job, "same breach time: the deeper level wins")
+	assert.Equal(t, "job_b", sources[2].Job)
+	assert.Equal(t, "job_c", sources[3].Job, "no breach time sorts last")
 }
 
 func TestPublisher_BreachSourceIsPerRun(t *testing.T) {

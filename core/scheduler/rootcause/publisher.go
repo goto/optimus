@@ -148,8 +148,17 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 			Status:      string(state.Status),
 			InferredSLA: state.InferredSLA,
 		}
-		if state.Status == scheduler.SLABreachCauseNotStarted {
-			source.LatestSafeStart = state.Evidence.LatestSafeStartAt
+		switch state.Status {
+		case scheduler.SLABreachCauseNotStarted:
+			// a not-started source breaches at its latest safe start: starting any
+			// later could no longer have met the deadline
+			if safeStart, ok := effectiveSafeStartOf(state); ok {
+				source.LatestSafeStart = &safeStart
+				source.BreachedAt = &safeStart
+			}
+		default:
+			// a running-late source crossed its inferred SLA
+			source.BreachedAt = state.InferredSLA
 		}
 		if state.EstimatedDuration != nil {
 			source.EstimatedDurationSeconds = scheduler.IntPtr(int(state.EstimatedDuration.Seconds()))
@@ -166,7 +175,41 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 		}
 		sources = append(sources, source)
 	}
+	sortBreachSources(sources)
 	return sources
+}
+
+// effectiveSafeStartOf returns the source run's effective safe start when it can be
+// derived (see effectiveSafeStart): false when the state carries neither a historical
+// start offset nor an estimated duration to derive it from.
+func effectiveSafeStartOf(state *scheduler.JobState) (time.Time, bool) {
+	if state.HistoricalStartOffset == nil && state.EstimatedDuration == nil {
+		return time.Time{}, false
+	}
+	return effectiveSafeStart(*state), true
+}
+
+// sortBreachSources orders the breach sources by breach time, earliest first, so the
+// first entry is the source that breached its inferred SLA first and triggered the
+// detection. Ties resolve to the deeper level (closer to the origin), then project
+// and job name; sources without a derivable breach time sort last.
+func sortBreachSources(sources []scheduler.EvidenceBreachSource) {
+	sort.SliceStable(sources, func(i, j int) bool {
+		a, b := sources[i], sources[j]
+		if a.BreachedAt != nil && b.BreachedAt != nil && !a.BreachedAt.Equal(*b.BreachedAt) {
+			return a.BreachedAt.Before(*b.BreachedAt)
+		}
+		if (a.BreachedAt == nil) != (b.BreachedAt == nil) {
+			return a.BreachedAt != nil // sources without a breach time sort last
+		}
+		if a.Level != b.Level {
+			return a.Level > b.Level
+		}
+		if a.Project != b.Project {
+			return a.Project < b.Project
+		}
+		return a.Job < b.Job
+	})
 }
 
 // chainEvidence reverses the target→origin path into an origin→target trace with each

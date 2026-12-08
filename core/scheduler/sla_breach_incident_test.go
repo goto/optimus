@@ -419,6 +419,7 @@ func TestRootCauseDetailsEvidenceSerialization(t *testing.T) {
 					Project: "p_b", Job: "job_b1", Level: 3,
 					Status:      string(scheduler.SLABreachCauseRunningLate),
 					InferredSLA: scheduler.TimePtr(safeStart),
+					BreachedAt:  scheduler.TimePtr(safeStart.Add(5 * time.Minute)),
 					Chain: []scheduler.EvidenceChainNode{
 						{Project: "p_b", Job: "job_b1", Level: 3, InferredSLA: scheduler.TimePtr(safeStart)},
 						{Project: "p_root", Job: "job_target", Level: 0},

@@ -1474,8 +1474,10 @@ func TestPublisher_BreachSourcesEarliestFirst(t *testing.T) {
 		JobRun:        scheduler.JobRunSummary{JobName: "job_z_wait", ScheduledAt: testBaseTime.Add(-2 * time.Hour)},
 	}
 	targetPathState := func() *scheduler.JobState {
-		return &scheduler.JobState{JobName: "job_target", Tenant: testTenant,
-			JobSLAState: scheduler.JobSLAState{InferredSLA: ptr(testBaseTime.Add(2 * time.Hour))}}
+		return &scheduler.JobState{
+			JobName: "job_target", Tenant: testTenant,
+			JobSLAState: scheduler.JobSLAState{InferredSLA: ptr(testBaseTime.Add(2 * time.Hour))},
+		}
 	}
 	finding := withRunKeys(target, &rootcause.BreachFinding{
 		// the origins are deliberately listed in job-name order, not breach order

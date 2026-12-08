@@ -150,9 +150,9 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 		}
 		switch state.Status {
 		case scheduler.SLABreachCauseNotStarted:
-			// a not-started source breaches at its latest safe start: starting any
-			// later could no longer have met the deadline
-			if safeStart, ok := effectiveSafeStartOf(state); ok {
+			// a not-started source breaches at its latest safe start.
+			// the zero time means the safe start could not be derived, so the source sorts last
+			if safeStart := effectiveSafeStart(*state); !safeStart.IsZero() {
 				source.LatestSafeStart = &safeStart
 				source.BreachedAt = &safeStart
 			}
@@ -177,16 +177,6 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 	}
 	sortBreachSources(sources)
 	return sources
-}
-
-// effectiveSafeStartOf returns the source run's effective safe start when it can be
-// derived (see effectiveSafeStart): false when the state carries neither a historical
-// start offset nor an estimated duration to derive it from.
-func effectiveSafeStartOf(state *scheduler.JobState) (time.Time, bool) {
-	if state.HistoricalStartOffset == nil && state.EstimatedDuration == nil {
-		return time.Time{}, false
-	}
-	return effectiveSafeStart(*state), true
 }
 
 // sortBreachSources orders the breach sources by breach time, earliest first, so the

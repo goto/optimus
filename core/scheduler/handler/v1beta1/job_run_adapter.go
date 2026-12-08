@@ -497,9 +497,6 @@ func toRootCauseResponse(incidents []*scheduler.SLABreachIncidentWithImpacts) *p
 	return response
 }
 
-// breachSourcesToProto maps the stored inferred-SLA breach sources of a reason,
-// keeping their order: the engine sorts them earliest breach first, so the first
-// entry is the source that breached its inferred SLA first and triggered the detection.
 func breachSourcesToProto(evidence *scheduler.ReasonEvidence) []*pb.InferredSLABreachSource {
 	if evidence == nil || len(evidence.BreachSources) == 0 {
 		return nil

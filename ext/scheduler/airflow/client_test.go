@@ -15,7 +15,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_model/go"
+	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +27,18 @@ func counterValue(t *testing.T, counter prometheus.Counter) float64 {
 	metric := &io_prometheus_client.Metric{}
 	require.NoError(t, counter.Write(metric))
 	return metric.GetCounter().GetValue()
+}
+
+// counterDelta snapshots the airflow_api counter for the given labels and returns
+// a func reporting how much it has increased since. airflowAPIMetrics is a
+// package-level counter, so absolute values accumulate across tests and across
+// repeated runs (go test -count=N); always assert on the delta.
+func counterDelta(t *testing.T, apiName, status, errClass string) func() float64 {
+	t.Helper()
+	start := counterValue(t, airflowAPIMetrics.WithLabelValues(apiName, status, errClass))
+	return func() float64 {
+		return counterValue(t, airflowAPIMetrics.WithLabelValues(apiName, status, errClass)) - start
+	}
 }
 
 func TestClientAirflowInvokeRetriesTransientErrors(t *testing.T) {
@@ -47,8 +59,9 @@ func TestClientAirflowInvokeRetriesTransientErrors(t *testing.T) {
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	body, err := client.Invoke(context.Background(), airflowRequest{
-		path:   "test",
-		method: http.MethodGet,
+		path:    "test",
+		apiName: "retries_transient_errors",
+		method:  http.MethodGet,
 	}, testSchedulerAuth(srv.URL))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"ok":true}`, string(body))
@@ -69,8 +82,9 @@ func TestClientAirflowInvokeRetriesRetryableHTTPStatus(t *testing.T) {
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 2, RetryBackoffMs: 1})
 	body, err := client.Invoke(context.Background(), airflowRequest{
-		path:   "test",
-		method: http.MethodGet,
+		path:    "test",
+		apiName: "retries_retryable_status",
+		method:  http.MethodGet,
 	}, testSchedulerAuth(srv.URL))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"ok":true}`, string(body))
@@ -87,8 +101,9 @@ func TestClientAirflowInvokeDoesNotRetryClientErrors(t *testing.T) {
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
-		path:   "test",
-		method: http.MethodGet,
+		path:    "test",
+		apiName: "no_retry_client_error",
+		method:  http.MethodGet,
 	}, testSchedulerAuth(srv.URL))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), strconv.Itoa(http.StatusNotFound))
@@ -107,6 +122,9 @@ func TestClientAirflowInvokeMetricSuccessAfterRetry(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	okDelta := counterDelta(t, "dag_run_create", "200 OK", "")
+	badGatewayDelta := counterDelta(t, "dag_run_create", "502 Bad Gateway", "")
+
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
 		path:    "api/v1/dags/test/dagRuns",
@@ -118,8 +136,8 @@ func TestClientAirflowInvokeMetricSuccessAfterRetry(t *testing.T) {
 	// 2 attempts, but the call is counted once, with the final (successful) outcome;
 	// the intermediate 502 must not be counted as an error
 	assert.Equal(t, int32(2), attempts.Load())
-	assert.Equal(t, float64(1), counterValue(t, airflowAPIMetrics.WithLabelValues("dag_run_create", "200 OK", "")))
-	assert.Equal(t, float64(0), counterValue(t, airflowAPIMetrics.WithLabelValues("dag_run_create", "502 Bad Gateway", "")))
+	assert.Equal(t, float64(1), okDelta())
+	assert.Equal(t, float64(0), badGatewayDelta())
 }
 
 func TestClientAirflowInvokeMetricFailureAfterRetriesExhausted(t *testing.T) {
@@ -129,6 +147,8 @@ func TestClientAirflowInvokeMetricFailureAfterRetriesExhausted(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(srv.Close)
+
+	unavailableDelta := counterDelta(t, "dags_list", "503 Service Unavailable", "")
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
@@ -140,7 +160,7 @@ func TestClientAirflowInvokeMetricFailureAfterRetriesExhausted(t *testing.T) {
 
 	// 3 failed attempts still count as 1 call
 	assert.Equal(t, int32(3), attempts.Load())
-	assert.Equal(t, float64(1), counterValue(t, airflowAPIMetrics.WithLabelValues("dags_list", "503 Service Unavailable", "")))
+	assert.Equal(t, float64(1), unavailableDelta())
 }
 
 func TestClientAirflowInvokeMetricNonRetryableCountsOnce(t *testing.T) {
@@ -148,6 +168,8 @@ func TestClientAirflowInvokeMetricNonRetryableCountsOnce(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	t.Cleanup(srv.Close)
+
+	notFoundDelta := counterDelta(t, "dag_run_get", "404 Not Found", "")
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
@@ -157,21 +179,7 @@ func TestClientAirflowInvokeMetricNonRetryableCountsOnce(t *testing.T) {
 	}, testSchedulerAuth(srv.URL))
 	require.Error(t, err)
 
-	assert.Equal(t, float64(1), counterValue(t, airflowAPIMetrics.WithLabelValues("dag_run_get", "404 Not Found", "")))
-}
-
-func TestClientAirflowInvokeMetricFallsBackToPath(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 1, RetryBackoffMs: 1})
-	_, err := client.Invoke(context.Background(), airflowRequest{path: "no_api_name_path", method: http.MethodGet}, testSchedulerAuth(srv.URL))
-	require.NoError(t, err)
-
-	assert.Equal(t, float64(1), counterValue(t, airflowAPIMetrics.WithLabelValues("no_api_name_path", "200 OK", "")))
+	assert.Equal(t, float64(1), notFoundDelta())
 }
 
 func TestClientAirflowInvokeTransportErrorClassification(t *testing.T) {
@@ -184,6 +192,10 @@ func TestClientAirflowInvokeTransportErrorClassification(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	// a hijacked-and-closed connection surfaces as EOF or connection reset depending on timing
+	eofDelta := counterDelta(t, "transport_probe", "error", "eof")
+	resetDelta := counterDelta(t, "transport_probe", "error", "connection_reset")
+
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 1, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
 		path:    "test",
@@ -193,8 +205,7 @@ func TestClientAirflowInvokeTransportErrorClassification(t *testing.T) {
 	require.Error(t, err)
 
 	// the transport failure is classified into the bounded "error" status with a small label set
-	assert.Equal(t, float64(1), counterValue(t, airflowAPIMetrics.WithLabelValues("transport_probe", "error", "eof"))+
-		counterValue(t, airflowAPIMetrics.WithLabelValues("transport_probe", "error", "connection_reset")))
+	assert.Equal(t, float64(1), eofDelta()+resetDelta())
 }
 
 func TestClassifyAirflowError(t *testing.T) {

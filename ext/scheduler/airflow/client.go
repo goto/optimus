@@ -113,7 +113,7 @@ func NewAirflowClient(cfg config.AirflowClientConfig) *ClientAirflow {
 func (ac ClientAirflow) Invoke(ctx context.Context, r airflowRequest, auth SchedulerAuth) ([]byte, error) {
 	body, outcome, err := ac.invokeWithRetry(ctx, r, auth)
 	// count the call once, with the outcome of the last attempt
-	airflowAPIMetrics.WithLabelValues(apiNameOf(r), outcome.status, outcome.errClass).Inc()
+	airflowAPIMetrics.WithLabelValues(r.apiName, outcome.status, outcome.errClass).Inc()
 	return body, err
 }
 
@@ -208,13 +208,6 @@ func buildEndPoint(host, path, query string) string {
 		RawQuery: query,
 	}
 	return u.String()
-}
-
-func apiNameOf(r airflowRequest) string {
-	if r.apiName != "" {
-		return r.apiName
-	}
-	return r.path
 }
 
 // classifyAirflowError maps a transport error to a small fixed set of values so

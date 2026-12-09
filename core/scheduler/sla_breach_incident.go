@@ -138,7 +138,6 @@ type EvidenceBreachSource struct {
 	Level                    int                  `json:"level"`
 	Status                   string               `json:"status,omitempty"` // RUNNING_LATE | NOT_STARTED
 	InferredSLA              *time.Time           `json:"inferred_sla,omitempty"`
-	LatestSafeStart          *time.Time           `json:"latest_safe_start,omitempty"` // NOT_STARTED only
 	EstimatedDurationSeconds *int                 `json:"estimated_duration_seconds,omitempty"`
 	BreachedAt               *time.Time           `json:"breached_at,omitempty"`
 	Chain                    []EvidenceChainNode  `json:"chain,omitempty"`

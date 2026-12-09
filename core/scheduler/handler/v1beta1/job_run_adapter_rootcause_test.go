@@ -142,7 +142,6 @@ func TestToRootCauseResponse(t *testing.T) {
 										Project: "p_root", Job: "job_wait", Level: 3,
 										Status:                   string(scheduler.SLABreachCauseNotStarted),
 										ScheduledAt:              scheduler.TimePtr(scheduledAt),
-										LatestSafeStart:          scheduler.TimePtr(scheduledAt.Add(90 * time.Minute)),
 										BreachedAt:               scheduler.TimePtr(scheduledAt.Add(90 * time.Minute)),
 										EstimatedDurationSeconds: scheduler.IntPtr(1800),
 									},

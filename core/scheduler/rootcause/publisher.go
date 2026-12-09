@@ -150,10 +150,10 @@ func breachSourcesEvidence(ev TargetEvaluation) []scheduler.EvidenceBreachSource
 		}
 		switch state.Status {
 		case scheduler.SLABreachCauseNotStarted:
-			// a not-started source breaches at its latest safe start.
-			// the zero time means the safe start could not be derived, so the source sorts last
+			// a not-started source breaches at its latest safe start: starting any
+			// later could no longer have met the deadline; the zero time means the
+			// safe start could not be derived, so the source sorts last
 			if safeStart := effectiveSafeStart(*state); !safeStart.IsZero() {
-				source.LatestSafeStart = &safeStart
 				source.BreachedAt = &safeStart
 			}
 		default:

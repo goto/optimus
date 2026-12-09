@@ -1176,6 +1176,38 @@
         }
       }
     },
+    "v1beta1InferredSLABreachSource": {
+      "type": "object",
+      "properties": {
+        "projectName": {
+          "type": "string"
+        },
+        "jobName": {
+          "type": "string"
+        },
+        "scheduledAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "relativeLevel": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Hops from the impacted target (0 = the target itself)."
+        },
+        "status": {
+          "type": "string",
+          "title": "RUNNING_LATE | NOT_STARTED"
+        },
+        "estimatedDuration": {
+          "type": "string"
+        },
+        "breachedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When this source crossed its limit: its inferred SLA for RUNNING_LATE, its\nlatest safe start for NOT_STARTED. breach_sources is ordered by this value."
+        }
+      }
+    },
     "v1beta1InstanceSpecType": {
       "type": "string",
       "enum": [
@@ -1700,6 +1732,16 @@
         }
       }
     },
+    "v1beta1RootCauseDelayScope": {
+      "type": "string",
+      "enum": [
+        "ROOT_CAUSE_DELAY_SCOPE_UNSPECIFIED",
+        "ROOT_CAUSE_DELAY_SCOPE_JOB",
+        "ROOT_CAUSE_DELAY_SCOPE_PROJECT"
+      ],
+      "default": "ROOT_CAUSE_DELAY_SCOPE_UNSPECIFIED",
+      "description": " - ROOT_CAUSE_DELAY_SCOPE_JOB: The delay comes from the single job named by RootCause.project_name/job_name.\n - ROOT_CAUSE_DELAY_SCOPE_PROJECT: The delay is the summed induced delay of the project's jobs on the wait chain;\nRootCause.project_name/job_name is the project's representative (max-delay) job."
+    },
     "v1beta1RootCauseEvidence": {
       "type": "object",
       "properties": {
@@ -1769,6 +1811,17 @@
         "sourceType": {
           "type": "string",
           "description": "The third-party type behind a THIRD_PARTY_DELAY, e.g. \"dex\"."
+        },
+        "delayScope": {
+          "$ref": "#/definitions/v1beta1RootCauseDelayScope",
+          "description": "How to read induced_delay; set for RUNTIME_DELAY only."
+        },
+        "breachSources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/v1beta1InferredSLABreachSource"
+          },
+          "description": "Inferred-SLA breach sources behind this detection, earliest breach first:\nbreach_sources[0] is the source that breached its inferred SLA first and\ntriggered the detection."
         }
       }
     },

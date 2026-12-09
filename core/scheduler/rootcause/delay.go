@@ -64,14 +64,17 @@ func startedLateDelay(state scheduler.JobState, referenceTime time.Time) time.Du
 }
 
 // effectiveSafeStart is the latest a job could have started without being behind, floored at
-// the job's own ScheduledAt.
+// the job's own ScheduledAt. The zero time means it cannot be derived: the state carries
+// neither a historical start offset nor an estimated duration.
 func effectiveSafeStart(state scheduler.JobState) time.Time {
 	scheduledAt := state.JobRun.ScheduledAt
 	var safeStart time.Time
 	if state.HistoricalStartOffset != nil {
 		safeStart = scheduledAt.Add(*state.HistoricalStartOffset)
-	} else {
+	} else if state.EstimatedDuration != nil {
 		safeStart = state.InferredSLA.Add(-*state.EstimatedDuration)
+	} else {
+		return time.Time{}
 	}
 	if scheduledAt.After(safeStart) {
 		return scheduledAt

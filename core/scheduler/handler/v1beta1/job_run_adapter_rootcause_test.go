@@ -133,6 +133,28 @@ func TestToRootCauseResponse(t *testing.T) {
 							Reason:              scheduler.TierRuntimeDelay,
 							Status:              scheduler.ReasonStatusActive,
 							InducedDelaySeconds: 2400,
+							DelayScope:          scheduler.DelayScopeProject,
+							Evidence: &scheduler.ReasonEvidence{
+								ReferenceTime: scheduledAt.Add(3 * time.Hour),
+								// already sorted earliest breach first by the engine
+								BreachSources: []scheduler.EvidenceBreachSource{
+									{
+										Project: "p_root", Job: "job_wait", Level: 3,
+										Status:                   string(scheduler.SLABreachCauseNotStarted),
+										ScheduledAt:              scheduler.TimePtr(scheduledAt),
+										BreachedAt:               scheduler.TimePtr(scheduledAt.Add(90 * time.Minute)),
+										EstimatedDurationSeconds: scheduler.IntPtr(1800),
+									},
+									{
+										Project: "p_root", Job: "job_upstream", Level: 2,
+										Status:                   string(scheduler.SLABreachCauseRunningLate),
+										ScheduledAt:              scheduler.TimePtr(scheduledAt),
+										InferredSLA:              scheduler.TimePtr(scheduledAt.Add(2 * time.Hour)),
+										BreachedAt:               scheduler.TimePtr(scheduledAt.Add(2 * time.Hour)),
+										EstimatedDurationSeconds: scheduler.IntPtr(1800),
+									},
+								},
+							},
 						},
 						{
 							Reason:              scheduler.TierThirdPartyDelay,
@@ -164,10 +186,35 @@ func TestToRootCauseResponse(t *testing.T) {
 	assert.Equal(t, pb.RootCauseReason_ROOT_CAUSE_REASON_RUNTIME_DELAY, rootCause.Reasons[0].Reason)
 	assert.Equal(t, pb.RootCauseStatus_ROOT_CAUSE_STATUS_ACTIVE, rootCause.Reasons[0].Status)
 	assert.Equal(t, durationpb.New(40*time.Minute), rootCause.Reasons[0].InducedDelay)
+	assert.Equal(t, pb.RootCauseDelayScope_ROOT_CAUSE_DELAY_SCOPE_PROJECT, rootCause.Reasons[0].DelayScope,
+		"the runtime delay is the project-wide sum")
+	if assert.Len(t, rootCause.Reasons[0].BreachSources, 2) {
+		// the stored order is kept: earliest breach first
+		waitSource := rootCause.Reasons[0].BreachSources[0]
+		assert.Equal(t, "p_root", waitSource.ProjectName)
+		assert.Equal(t, "job_wait", waitSource.JobName)
+		assert.Equal(t, timestamppb.New(scheduledAt), waitSource.ScheduledAt)
+		assert.Equal(t, int32(3), waitSource.RelativeLevel)
+		assert.Equal(t, string(scheduler.SLABreachCauseNotStarted), waitSource.Status)
+		assert.Equal(t, timestamppb.New(scheduledAt.Add(90*time.Minute)), waitSource.BreachedAt,
+			"a not-started source breaches at its latest safe start")
+		assert.Equal(t, durationpb.New(30*time.Minute), waitSource.EstimatedDuration)
+
+		lateSource := rootCause.Reasons[0].BreachSources[1]
+		assert.Equal(t, "job_upstream", lateSource.JobName)
+		assert.Equal(t, int32(2), lateSource.RelativeLevel)
+		assert.Equal(t, string(scheduler.SLABreachCauseRunningLate), lateSource.Status)
+		assert.Equal(t, timestamppb.New(scheduledAt.Add(2*time.Hour)), lateSource.BreachedAt,
+			"a running-late source breaches at its inferred SLA")
+	}
 	assert.Equal(t, pb.RootCauseReason_ROOT_CAUSE_REASON_THIRD_PARTY_DELAY, rootCause.Reasons[1].Reason)
 	assert.Equal(t, pb.RootCauseStatus_ROOT_CAUSE_STATUS_RESOLVED, rootCause.Reasons[1].Status)
+	assert.Equal(t, durationpb.New(10*time.Minute), rootCause.Reasons[1].InducedDelay)
 	assert.Equal(t, []string{"wait_dex_events"}, rootCause.Reasons[1].BlockedOnSensors)
 	assert.Equal(t, "dex", rootCause.Reasons[1].SourceType)
+	assert.Equal(t, pb.RootCauseDelayScope_ROOT_CAUSE_DELAY_SCOPE_UNSPECIFIED, rootCause.Reasons[1].DelayScope,
+		"the delay scope is a runtime-delay concept only")
+	assert.Nil(t, rootCause.Reasons[1].BreachSources)
 
 	assert.Len(t, rootCause.ImpactedJobs, 1)
 	assert.Equal(t, "p_down", rootCause.ImpactedJobs[0].ProjectName)

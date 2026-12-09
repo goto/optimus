@@ -383,6 +383,11 @@ var rootCauseStatusToProto = map[scheduler.ReasonStatus]pb.RootCauseStatus{
 	scheduler.ReasonStatusResolved: pb.RootCauseStatus_ROOT_CAUSE_STATUS_RESOLVED,
 }
 
+var rootCauseDelayScopeToProto = map[string]pb.RootCauseDelayScope{
+	scheduler.DelayScopeJob:     pb.RootCauseDelayScope_ROOT_CAUSE_DELAY_SCOPE_JOB,
+	scheduler.DelayScopeProject: pb.RootCauseDelayScope_ROOT_CAUSE_DELAY_SCOPE_PROJECT,
+}
+
 // fromDamperFactor adapts the request's damper factor; an unset method falls back to
 // the exponential application, matching the config's default.
 func fromDamperFactor(pbDamper *pb.DamperFactor) scheduler.DamperFactor {
@@ -473,6 +478,11 @@ func toRootCauseResponse(incidents []*scheduler.SLABreachIncidentWithImpacts) *p
 				BlockedOnSensors: reason.BlockedOnSensors,
 				SourceType:       reason.SourceType,
 			}
+			if reason.Reason == scheduler.TierRuntimeDelay {
+				// how to read induced_delay: one job's delay or a project-wide sum
+				detail.DelayScope = rootCauseDelayScopeToProto[reason.DelayScope]
+			}
+			detail.BreachSources = breachSourcesToProto(reason.Evidence)
 			rootCause.Reasons = append(rootCause.Reasons, detail)
 		}
 		for _, impacted := range incident.Impacts {
@@ -485,4 +495,30 @@ func toRootCauseResponse(incidents []*scheduler.SLABreachIncidentWithImpacts) *p
 		response.RootCauses = append(response.RootCauses, rootCause)
 	}
 	return response
+}
+
+func breachSourcesToProto(evidence *scheduler.ReasonEvidence) []*pb.InferredSLABreachSource {
+	if evidence == nil || len(evidence.BreachSources) == 0 {
+		return nil
+	}
+	out := make([]*pb.InferredSLABreachSource, 0, len(evidence.BreachSources))
+	for _, source := range evidence.BreachSources {
+		item := &pb.InferredSLABreachSource{
+			ProjectName:   source.Project,
+			JobName:       source.Job,
+			RelativeLevel: int32(source.Level),
+			Status:        source.Status,
+		}
+		if source.ScheduledAt != nil {
+			item.ScheduledAt = timestamppb.New(*source.ScheduledAt)
+		}
+		if source.EstimatedDurationSeconds != nil {
+			item.EstimatedDuration = durationpb.New(time.Duration(*source.EstimatedDurationSeconds) * time.Second)
+		}
+		if source.BreachedAt != nil {
+			item.BreachedAt = timestamppb.New(*source.BreachedAt)
+		}
+		out = append(out, item)
+	}
+	return out
 }

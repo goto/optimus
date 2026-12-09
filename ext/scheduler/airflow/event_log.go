@@ -109,10 +109,10 @@ func (s *Scheduler) fetchEventLogPage(ctx context.Context, schdAuth SchedulerAut
 	params.Add("offset", strconv.Itoa(offset))
 
 	req := airflowRequest{
-		path:    eventLogsURL,
-		apiName: "event_logs_list",
-		method:  http.MethodGet,
-		query:   params.Encode(),
+		path:       eventLogsURL,
+		metricPath: eventLogsURL,
+		method:     http.MethodGet,
+		query:      params.Encode(),
 	}
 
 	resp, err := s.client.Invoke(ctx, req, schdAuth)

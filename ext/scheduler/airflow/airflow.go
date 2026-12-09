@@ -45,6 +45,16 @@ const (
 	dagRunIDURL        = "api/v1/dags/%s/dagRuns/%s"
 	airflowDateFormat  = "2006-01-02T15:04:05+00:00"
 
+	// metric path placeholders, used to build the bounded route-template label
+	// for the airflow_api metric (never real identifiers)
+	phJobName    = "{job_name}"
+	phDagRunID   = "{dag_run_id}"
+	phOperatorID = "{operator_id}"
+	phRoleName   = "{role_name}"
+
+	// metric paths for routes without a dedicated constant
+	metricPathDagUpdateState = dagURL + "/" + phJobName
+
 	schedulerHostKey = "SCHEDULER_HOST"
 
 	baseLibFileName = "__lib.py"
@@ -438,7 +448,7 @@ func (s *Scheduler) fetchJobRunBatch(ctx context.Context, tnnt tenant.Tenant, jo
 		return nil, errors.Wrap(EntityAirflow, "unable to marshal dag run request", err)
 	}
 
-	req := airflowRequest{path: dagStatusBatchURL, apiName: "dag_runs_batch_list", method: http.MethodPost, body: reqBody}
+	req := airflowRequest{path: dagStatusBatchURL, metricPath: dagStatusBatchURL, method: http.MethodPost, body: reqBody}
 
 	schdAuth, err := s.getSchedulerAuth(ctx, tnnt.ProjectName())
 	if err != nil {
@@ -504,10 +514,10 @@ func (s *Scheduler) fetchJobs(ctx context.Context, schdAuth SchedulerAuth, offse
 	params.Add("order_by", "dag_id")
 	params.Add("offset", strconv.Itoa(offset))
 	req := airflowRequest{
-		path:    dagURL,
-		apiName: "dags_list",
-		method:  http.MethodGet,
-		query:   params.Encode(),
+		path:       dagURL,
+		metricPath: dagURL,
+		method:     http.MethodGet,
+		query:      params.Encode(),
 	}
 
 	resp, err := s.client.Invoke(ctx, req, schdAuth)
@@ -583,10 +593,10 @@ func (s *Scheduler) UpdateJobState(ctx context.Context, project tenant.ProjectNa
 	for _, jobName := range jobNames {
 		go func(jobName job.Name) {
 			req := airflowRequest{
-				path:    path.Join(dagURL, jobName.String()),
-				apiName: "dags_update_state",
-				method:  http.MethodPatch,
-				body:    data,
+				path:       path.Join(dagURL, jobName.String()),
+				metricPath: metricPathDagUpdateState,
+				method:     http.MethodPatch,
+				body:       data,
 			}
 			_, err := s.client.Invoke(spanCtx, req, schdAuth)
 			ch <- err
@@ -643,8 +653,9 @@ func (s *Scheduler) getSchedulerAuth(ctx context.Context, projectName tenant.Pro
 
 	schdHost := strings.ReplaceAll(host, "http://", "")
 	return SchedulerAuth{
-		host:  schdHost,
-		token: auth.Value(),
+		project: projectName.String(),
+		host:    schdHost,
+		token:   auth.Value(),
 	}, nil
 }
 
@@ -658,9 +669,9 @@ func (s *Scheduler) GetRolePermissions(ctx context.Context, t tenant.Tenant, rol
 		return nil, err
 	}
 	req := airflowRequest{
-		path:    fmt.Sprintf(rolesPermissionURL, roleName),
-		apiName: "roles_permissions",
-		method:  http.MethodGet,
+		path:       fmt.Sprintf(rolesPermissionURL, roleName),
+		metricPath: fmt.Sprintf(rolesPermissionURL, phRoleName),
+		method:     http.MethodGet,
 	}
 
 	resp, err := s.client.Invoke(ctx, req, schAuth)
@@ -690,10 +701,10 @@ func (s *Scheduler) AddRole(ctx context.Context, tnnt tenant.Tenant, roleName st
 	}
 	data := []byte(fmt.Sprintf(`{"name": %q,"actions": []}`, roleName))
 	req := airflowRequest{
-		path:    rolesURL,
-		apiName: "roles_create",
-		method:  http.MethodPost,
-		body:    data,
+		path:       rolesURL,
+		metricPath: rolesURL,
+		method:     http.MethodPost,
+		body:       data,
 	}
 
 	resp, err := s.client.Invoke(ctx, req, schAuth)
@@ -718,10 +729,10 @@ func (s *Scheduler) ClearBatch(ctx context.Context, tnnt tenant.Tenant, jobName 
 		startExecutionTime.UTC().Format(airflowDateFormat),
 		endExecutionTime.UTC().Format(airflowDateFormat)))
 	req := airflowRequest{
-		path:    fmt.Sprintf(dagRunClearURL, jobName.String()),
-		apiName: "dag_run_clear",
-		method:  http.MethodPost,
-		body:    data,
+		path:       fmt.Sprintf(dagRunClearURL, jobName.String()),
+		metricPath: fmt.Sprintf(dagRunClearURL, phJobName),
+		method:     http.MethodPost,
+		body:       data,
 	}
 	schdAuth, err := s.getSchedulerAuth(ctx, tnnt.ProjectName())
 	if err != nil {
@@ -741,10 +752,10 @@ func (s *Scheduler) CancelRun(ctx context.Context, tnnt tenant.Tenant, jobName s
 	defer span.End()
 	data := []byte(`{"state": "failed"}`)
 	req := airflowRequest{
-		path:    fmt.Sprintf(dagRunIDURL, jobName.String(), dagRunID),
-		apiName: "dag_run_cancel",
-		method:  http.MethodPatch,
-		body:    data,
+		path:       fmt.Sprintf(dagRunIDURL, jobName.String(), dagRunID),
+		metricPath: fmt.Sprintf(dagRunIDURL, phJobName, phDagRunID),
+		method:     http.MethodPatch,
+		body:       data,
 	}
 	schdAuth, err := s.getSchedulerAuth(ctx, tnnt.ProjectName())
 	if err != nil {
@@ -766,10 +777,10 @@ func (s *Scheduler) CreateRun(ctx context.Context, tnnt tenant.Tenant, jobName s
 		executionTime.UTC().Format(airflowDateFormat)),
 	)
 	req := airflowRequest{
-		path:    fmt.Sprintf(dagRunCreateURL, jobName.String()),
-		apiName: "dag_run_create",
-		method:  http.MethodPost,
-		body:    data,
+		path:       fmt.Sprintf(dagRunCreateURL, jobName.String()),
+		metricPath: fmt.Sprintf(dagRunCreateURL, phJobName),
+		method:     http.MethodPost,
+		body:       data,
 	}
 	schdAuth, err := s.getSchedulerAuth(ctx, tnnt.ProjectName())
 	if err != nil {
@@ -786,9 +797,9 @@ func (s *Scheduler) GetRunStatusByDagRunID(ctx context.Context, tnnt tenant.Tena
 	spanCtx, span := startChildSpan(ctx, "GetRunStatusByDagRunID")
 	defer span.End()
 	req := airflowRequest{
-		path:    fmt.Sprintf(dagRunIDURL, jobName.String(), dagRunID),
-		apiName: "dag_run_get",
-		method:  http.MethodGet,
+		path:       fmt.Sprintf(dagRunIDURL, jobName.String(), dagRunID),
+		metricPath: fmt.Sprintf(dagRunIDURL, phJobName, phDagRunID),
+		method:     http.MethodGet,
 	}
 	schdAuth, err := s.getSchedulerAuth(ctx, tnnt.ProjectName())
 	if err != nil {
@@ -811,9 +822,9 @@ func (s *Scheduler) GetOperatorInstance(ctx context.Context, tnnt tenant.Tenant,
 	defer span.End()
 
 	req := airflowRequest{
-		path:    fmt.Sprintf(getTaskInstanceURL, jobName.String(), dagRunID, operatorID),
-		apiName: "task_instance_get",
-		method:  http.MethodGet,
+		path:       fmt.Sprintf(getTaskInstanceURL, jobName.String(), dagRunID, operatorID),
+		metricPath: fmt.Sprintf(getTaskInstanceURL, phJobName, phDagRunID, phOperatorID),
+		method:     http.MethodGet,
 	}
 	schdAuth, err := s.getSchedulerAuth(ctx, tnnt.ProjectName())
 	if err != nil {

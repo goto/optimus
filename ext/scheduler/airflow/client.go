@@ -31,11 +31,15 @@ const (
 )
 
 type airflowRequest struct {
-	path    string
-	apiName string
-	query   string
-	method  string
-	body    []byte
+	path string
+	// metricPath is the required label value for the airflow_api metric. It must
+	// be the route template with {placeholder} names (eg "api/v1/dags/{job_name}"),
+	// never a path containing real job/run identifiers, which would create
+	// unbounded metric cardinality.
+	metricPath string
+	query      string
+	method     string
+	body       []byte
 }
 
 type DagRunListResponse struct {
@@ -68,8 +72,11 @@ type DagRunRequest struct {
 }
 
 type SchedulerAuth struct {
-	host  string
-	token string
+	// project identifies which Optimus project (and therefore which Airflow
+	// instance) the call goes to; it is used as a metric label.
+	project string
+	host    string
+	token   string
 }
 
 type ClientAirflow struct {
@@ -82,11 +89,12 @@ type ClientAirflow struct {
 // Invoke (not per HTTP attempt), labelled with the outcome of the final attempt.
 // status is the HTTP status of the last attempt (eg "200 OK", "503 Service Unavailable")
 // or "error" for a transport/read failure; error is a bounded error class
-// (see classifyAirflowError) or empty.
+// (see classifyAirflowError) or empty; path is the route template with {placeholder}
+// names; project identifies the Airflow instance the call went to.
 var airflowAPIMetrics = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "airflow_api",
 	Help: "airflow API calls by final outcome; incremented once per call, retries are not counted separately",
-}, []string{"api_name", "status", "error"})
+}, []string{"project", "path", "method", "status", "error"})
 
 // attemptOutcome describes how a single HTTP attempt ended, for metric labelling.
 type attemptOutcome struct {
@@ -113,7 +121,7 @@ func NewAirflowClient(cfg config.AirflowClientConfig) *ClientAirflow {
 func (ac ClientAirflow) Invoke(ctx context.Context, r airflowRequest, auth SchedulerAuth) ([]byte, error) {
 	body, outcome, err := ac.invokeWithRetry(ctx, r, auth)
 	// count the call once, with the outcome of the last attempt
-	airflowAPIMetrics.WithLabelValues(r.apiName, outcome.status, outcome.errClass).Inc()
+	airflowAPIMetrics.WithLabelValues(auth.project, r.metricPath, r.method, outcome.status, outcome.errClass).Inc()
 	return body, err
 }
 

@@ -653,9 +653,8 @@ func (s *Scheduler) getSchedulerAuth(ctx context.Context, projectName tenant.Pro
 
 	schdHost := strings.ReplaceAll(host, "http://", "")
 	return SchedulerAuth{
-		project: projectName.String(),
-		host:    schdHost,
-		token:   auth.Value(),
+		host:  schdHost,
+		token: auth.Value(),
 	}, nil
 }
 

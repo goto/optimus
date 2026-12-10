@@ -72,11 +72,8 @@ type DagRunRequest struct {
 }
 
 type SchedulerAuth struct {
-	// project identifies which Optimus project (and therefore which Airflow
-	// instance) the call goes to; it is used as a metric label.
-	project string
-	host    string
-	token   string
+	host  string
+	token string
 }
 
 type ClientAirflow struct {
@@ -90,11 +87,11 @@ type ClientAirflow struct {
 // status is the HTTP status of the last attempt (eg "200 OK", "503 Service Unavailable")
 // or "error" for a transport/read failure; error is a bounded error class
 // (see classifyAirflowError) or empty; path is the route template with {placeholder}
-// names; project identifies the Airflow instance the call went to.
+// names; host identifies the Airflow instance the call went to.
 var airflowAPIMetrics = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "airflow_api",
 	Help: "airflow API calls by final outcome; incremented once per call, retries are not counted separately",
-}, []string{"project", "path", "method", "status", "error"})
+}, []string{"host", "path", "method", "status", "error"})
 
 // attemptOutcome describes how a single HTTP attempt ended, for metric labelling.
 type attemptOutcome struct {
@@ -121,7 +118,7 @@ func NewAirflowClient(cfg config.AirflowClientConfig) *ClientAirflow {
 func (ac ClientAirflow) Invoke(ctx context.Context, r airflowRequest, auth SchedulerAuth) ([]byte, error) {
 	body, outcome, err := ac.invokeWithRetry(ctx, r, auth)
 	// count the call once, with the outcome of the last attempt
-	airflowAPIMetrics.WithLabelValues(auth.project, r.metricPath, r.method, outcome.status, outcome.errClass).Inc()
+	airflowAPIMetrics.WithLabelValues(auth.host, r.metricPath, r.method, outcome.status, outcome.errClass).Inc()
 	return body, err
 }
 

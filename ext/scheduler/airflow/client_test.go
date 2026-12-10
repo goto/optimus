@@ -33,11 +33,11 @@ func counterValue(t *testing.T, counter prometheus.Counter) float64 {
 // a func reporting how much it has increased since. airflowAPIMetrics is a
 // package-level counter, so absolute values accumulate across tests and across
 // repeated runs (go test -count=N); always assert on the delta.
-func counterDelta(t *testing.T, project, metricPath, method, status, errClass string) func() float64 {
+func counterDelta(t *testing.T, host, metricPath, method, status, errClass string) func() float64 {
 	t.Helper()
-	start := counterValue(t, airflowAPIMetrics.WithLabelValues(project, metricPath, method, status, errClass))
+	start := counterValue(t, airflowAPIMetrics.WithLabelValues(host, metricPath, method, status, errClass))
 	return func() float64 {
-		return counterValue(t, airflowAPIMetrics.WithLabelValues(project, metricPath, method, status, errClass)) - start
+		return counterValue(t, airflowAPIMetrics.WithLabelValues(host, metricPath, method, status, errClass)) - start
 	}
 }
 
@@ -123,15 +123,16 @@ func TestClientAirflowInvokeMetricSuccessAfterRetry(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	metricPath := fmt.Sprintf(dagRunCreateURL, phJobName)
-	okDelta := counterDelta(t, testProject, metricPath, http.MethodPost, "200 OK", "")
-	badGatewayDelta := counterDelta(t, testProject, metricPath, http.MethodPost, "502 Bad Gateway", "")
+	auth := testSchedulerAuth(srv.URL)
+	okDelta := counterDelta(t, auth.host, metricPath, http.MethodPost, "200 OK", "")
+	badGatewayDelta := counterDelta(t, auth.host, metricPath, http.MethodPost, "502 Bad Gateway", "")
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
 		path:       fmt.Sprintf(dagRunCreateURL, "test"),
-		metricPath: fmt.Sprintf(dagRunCreateURL, phJobName),
+		metricPath: metricPath,
 		method:     http.MethodPost,
-	}, testSchedulerAuth(srv.URL))
+	}, auth)
 	require.NoError(t, err)
 
 	// 2 attempts, but the call is counted once, with the final (successful) outcome;
@@ -149,14 +150,15 @@ func TestClientAirflowInvokeMetricFailureAfterRetriesExhausted(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	unavailableDelta := counterDelta(t, testProject, dagURL, http.MethodGet, "503 Service Unavailable", "")
+	auth := testSchedulerAuth(srv.URL)
+	unavailableDelta := counterDelta(t, auth.host, dagURL, http.MethodGet, "503 Service Unavailable", "")
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
 		path:       "test",
 		metricPath: dagURL,
 		method:     http.MethodGet,
-	}, testSchedulerAuth(srv.URL))
+	}, auth)
 	require.Error(t, err)
 
 	// 3 failed attempts still count as 1 call
@@ -170,14 +172,15 @@ func TestClientAirflowInvokeMetricNonRetryableCountsOnce(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	notFoundDelta := counterDelta(t, testProject, dagRunIDURL, http.MethodGet, "404 Not Found", "")
+	auth := testSchedulerAuth(srv.URL)
+	notFoundDelta := counterDelta(t, auth.host, dagRunIDURL, http.MethodGet, "404 Not Found", "")
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 3, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
 		path:       "test",
 		metricPath: dagRunIDURL,
 		method:     http.MethodGet,
-	}, testSchedulerAuth(srv.URL))
+	}, auth)
 	require.Error(t, err)
 
 	assert.Equal(t, float64(1), notFoundDelta())
@@ -193,35 +196,40 @@ func TestClientAirflowInvokeTransportErrorClassification(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	auth := testSchedulerAuth(srv.URL)
 	// a hijacked-and-closed connection surfaces as EOF or connection reset depending on timing
-	eofDelta := counterDelta(t, testProject, dagURL, http.MethodGet, "error", "eof")
-	resetDelta := counterDelta(t, testProject, dagURL, http.MethodGet, "error", "connection_reset")
+	eofDelta := counterDelta(t, auth.host, dagURL, http.MethodGet, "error", "eof")
+	resetDelta := counterDelta(t, auth.host, dagURL, http.MethodGet, "error", "connection_reset")
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 1, RetryBackoffMs: 1})
 	_, err := client.Invoke(context.Background(), airflowRequest{
 		path:       "test",
 		metricPath: dagURL,
 		method:     http.MethodGet,
-	}, testSchedulerAuth(srv.URL))
+	}, auth)
 	require.Error(t, err)
 
 	// the transport failure is classified into the bounded "error" status with a small label set
 	assert.Equal(t, float64(1), eofDelta()+resetDelta())
 }
 
-func TestClientAirflowInvokeMetricSeparatesProjects(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+func TestClientAirflowInvokeMetricSeparatesHosts(t *testing.T) {
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(srvA.Close)
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srvB.Close)
 
-	projectA := counterDelta(t, "project-a", dagURL, http.MethodGet, "503 Service Unavailable", "")
-	projectB := counterDelta(t, "project-b", dagURL, http.MethodGet, "503 Service Unavailable", "")
+	authA := testSchedulerAuth(srvA.URL)
+	authB := testSchedulerAuth(srvB.URL)
+	hostADelta := counterDelta(t, authA.host, dagURL, http.MethodGet, "503 Service Unavailable", "")
+	hostBDelta := counterDelta(t, authB.host, dagURL, http.MethodGet, "503 Service Unavailable", "")
 
 	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 1, RetryBackoffMs: 1})
-	for _, project := range []string{"project-a", "project-b"} {
-		auth := testSchedulerAuth(srv.URL)
-		auth.project = project
+	for _, auth := range []SchedulerAuth{authA, authB} {
 		_, err := client.Invoke(context.Background(), airflowRequest{
 			path:       "test",
 			metricPath: dagURL,
@@ -231,8 +239,8 @@ func TestClientAirflowInvokeMetricSeparatesProjects(t *testing.T) {
 	}
 
 	// same failing endpoint on two different Airflow instances: separate series
-	assert.Equal(t, float64(1), projectA())
-	assert.Equal(t, float64(1), projectB())
+	assert.Equal(t, float64(1), hostADelta())
+	assert.Equal(t, float64(1), hostBDelta())
 }
 
 func TestMetricPathPlaceholdersAreBounded(t *testing.T) {
@@ -285,9 +293,7 @@ func (timeoutError) Error() string   { return "i/o timeout" }
 func (timeoutError) Timeout() bool   { return true }
 func (timeoutError) Temporary() bool { return true }
 
-const testProject = "test-project"
-
 func testSchedulerAuth(serverURL string) SchedulerAuth {
 	host := strings.TrimPrefix(strings.TrimPrefix(serverURL, "https://"), "http://")
-	return SchedulerAuth{project: testProject, host: host, token: "user:pass"}
+	return SchedulerAuth{host: host, token: "user:pass"}
 }

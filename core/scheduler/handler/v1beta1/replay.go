@@ -250,7 +250,7 @@ func newReplayRequest(l log.Logger, req replayRequest) (*scheduler.Replay, error
 	allowedReplayCategories := utils.ListToMap(models.ReplayCategories)
 
 	if !utils.Contains(allowedReplayCategories, req.GetCategory()) {
-		err = fmt.Errorf("invalid category: %s, allowed categories are: DQ_FIX, BACKFILL, OTHERS", req.GetCategory())
+		err = fmt.Errorf("invalid category: %s, allowed categories are: %s", req.GetCategory(), strings.Join(models.ReplayCategories, ", "))
 		l.Error(err.Error())
 		return nil, errors.GRPCErr(errors.InvalidArgument(scheduler.EntityReplay, err.Error()), "unable to start replay for "+req.GetJobName())
 	}

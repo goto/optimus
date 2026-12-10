@@ -25,7 +25,7 @@ func TestReplayHandler(t *testing.T) {
 	ctx := context.Background()
 	projectName := "a-data-proj"
 	namespaceName := "a-namespace"
-	category := "BACKFILL"
+	category := "DQ_FIX"
 	approvalID, userID := "approval_id", "user_id"
 	jobTenant, _ := tenant.NewTenant(projectName, namespaceName)
 	jobName, _ := scheduler.JobNameFrom("a-job-name")

@@ -24,7 +24,7 @@ func TestBackfillHandler(t *testing.T) {
 	ctx := context.Background()
 	projectName := "a-data-proj"
 	namespaceName := "a-namespace"
-	category := "BACKFILL"
+	category := "DQ_FIX"
 	approvalID, userID := "approval_id", "user_id"
 	jobName, _ := scheduler.JobNameFrom("a-job-name")
 	startTime := timestamppb.New(time.Date(2023, 0o1, 0o1, 13, 0, 0, 0, time.UTC))

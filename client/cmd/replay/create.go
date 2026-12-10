@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/goto/salt/log"
@@ -90,7 +91,7 @@ func (r *createCommand) injectFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVarP(&r.description, "description", "d", "", "Description of why backfill is needed")
 	cmd.Flags().StringVarP(&r.jobConfig, "job-config", "", "", "additional job configurations")
 	cmd.Flags().BoolVarP(&r.dryRun, "dry-run", "", false, "inspect replayed runs without taking effect on scheduler")
-	cmd.Flags().StringVarP(&r.category, "category", "", "", "Category for replay: DQ_FIX, BACKFILL, OTHERS")
+	cmd.Flags().StringVarP(&r.category, "category", "", "", "Category for replay: "+strings.Join(models.ReplayCategories, ", "))
 	cmd.Flags().StringVarP(&r.userID, "user-id", "", "", "User Email ID for the replay request")
 	cmd.Flags().StringVarP(&r.approvalID, "approval-id", "", "Direct from CLI", "Approval ID for the replay request")
 
@@ -136,7 +137,7 @@ func (r *createCommand) RunE(_ *cobra.Command, args []string) error {
 	allowedReplayCategories := utils.ListToMap(models.ReplayCategories)
 
 	if !utils.Contains(allowedReplayCategories, r.category) {
-		return fmt.Errorf("invalid category: %s, allowed categories are: DQ_FIX, BACKFILL, OTHERS", r.category)
+		return fmt.Errorf("invalid category: %s, allowed categories are: %s", r.category, strings.Join(models.ReplayCategories, ", "))
 	}
 
 	replayReq, err := r.createReplayRequest(jobName, startTime, endTime, r.jobConfig)

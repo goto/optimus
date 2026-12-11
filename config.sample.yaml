@@ -191,6 +191,10 @@ alerting:
       # THIRD_PARTY_DELAY); FAILED_UPSTREAM, WAITING_UPSTREAM and AGGRESSIVE_SLA carry
       # no measured delay and are never affected — use skip_reasons for those.
       min_total_induced_delay_minutes: 0
+      # DisabledProjectRuntimeDelay mutes alerting for project-scoped RUNTIME_DELAY
+      # (a project's summed induced delay crossing the threshold). When true the
+      # incident is still recorded but its alert is not sent. Defaults to false.
+      disabled_project_runtime_delay: false
     # LineageBatchSize caps how many targets get their upstream lineage built at once
     # during root-cause identification. Peak memory grows with the batch, not the whole
     # project; lower it (e.g. 25) if identify requests exhaust the server's memory.

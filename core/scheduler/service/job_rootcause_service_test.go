@@ -847,6 +847,70 @@ func TestJobRootCauseService_AlertSuppression(t *testing.T) {
 		notifier.AssertExpectations(t)
 	})
 
+	t.Run("disabled_project_runtime_delay mutes only the project-sum runtime alert", func(t *testing.T) {
+		// u1 (finished 40m against a 20m baseline: 20m induced) breaches its inferred SLA
+		// and is the breach origin; its finished upstream u2 (24m against a 10m baseline:
+		// 14m induced) stays under its own inferred SLA. Neither crosses the 30m job
+		// threshold, but the 34m project sum does: a project-scoped RUNTIME_DELAY. Each
+		// job starts right after the previous one ends, so no scheduler delay is
+		// attributable.
+		targetScheduled := base.Add(1*time.Hour + 43*time.Minute)
+		u2Run := rcMakeRun("job_u2", base.Add(30*time.Minute),
+			1*time.Hour, rcPtr(base.Add(30*time.Minute)), rcPtr(base.Add(54*time.Minute)), "success")
+		u2Run.JobEndTime = u2Run.TaskEndTime
+		u1Run := rcMakeRun("job_u1", base.Add(55*time.Minute),
+			1*time.Hour, rcPtr(base.Add(55*time.Minute)), rcPtr(base.Add(1*time.Hour+35*time.Minute)), "success")
+		u1Run.JobEndTime = u1Run.TaskEndTime
+		targetRun := rcMakeRun("job_target", targetScheduled,
+			1*time.Hour, rcPtr(targetScheduled), nil, "running")
+		lineage := rcMakeLineage("job_target", tnnt, targetRun,
+			rcMakeLineage("job_u1", tnnt, u1Run,
+				rcMakeLineage("job_u2", tnnt, u2Run)))
+
+		deps := newDeps
+		durations := map[string]time.Duration{
+			"job_target": 100 * time.Minute,
+			"job_u1":     20 * time.Minute,
+			"job_u2":     10 * time.Minute,
+		}
+		alertConfig := &config.RootCauseAlertConfig{
+			RuntimeDelayThresholdMinutes:    30,
+			SchedulerDelayMinutesPerDepth:   2.5,
+			ThirdPartyDelayThresholdSeconds: 600,
+			AlertSuppression: config.AlertSuppressionConfig{
+				DisabledProjectRuntimeDelay: true,
+			},
+		}
+
+		incidents, notifier := evaluate(t, alertConfig, deps, lineage, durations, nil, nil)
+
+		assert.Len(t, incidents, 1, "incident is still produced and recorded")
+		notifier.AssertNotCalled(t, "SendRootCauseBreach")
+
+		// the default (not disabled) sends the project-sum alert to the project owner
+		alertConfig.AlertSuppression.DisabledProjectRuntimeDelay = false
+		notifier = &mockRootCauseNotifier{}
+		notifier.On("SendRootCauseBreach", mock.Anything).Once().Run(func(args mock.Arguments) {
+			alert := args.Get(0).(*scheduler.RootCauseBreachAlert)
+			assert.Equal(t, "proj-team", alert.Team)
+			assert.Equal(t, scheduler.TierRuntimeDelay, alert.Reason.Reason)
+			assert.Equal(t, scheduler.DelayScopeProject, alert.Reason.DelayScope)
+		})
+		teamGetter := &mockProjectTeamGetter{}
+		projectWithTeam, err := tenant.NewProject("p_root", map[string]string{
+			tenant.ProjectStoragePathKey:   "gs://bucket",
+			tenant.ProjectSchedulerHost:    "airflow.example.com",
+			tenant.ProjectAlertManagerTeam: "proj-team",
+		}, nil)
+		assert.NoError(t, err)
+		teamGetter.On("Get", ctx, projectName).Return(projectWithTeam, nil).Once()
+
+		incidents, _ = evaluate(t, alertConfig, deps, lineage, durations, notifier, teamGetter)
+
+		assert.Len(t, incidents, 1)
+		notifier.AssertExpectations(t)
+	})
+
 	t.Run("reasons without a measured delay ignore the induced-delay floor", func(t *testing.T) {
 		// FAILED_UPSTREAM carries no measured delay: a 15m floor must not mute it
 		a2Run := rcMakeRun("job_a2", base.Add(-2*time.Hour),

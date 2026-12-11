@@ -192,6 +192,7 @@ type RootCauseAlertConfig struct {
 type AlertSuppressionConfig struct {
 	SkipReasons                 []string `mapstructure:"skip_reasons"`
 	MinTotalInducedDelayMinutes int      `mapstructure:"min_total_induced_delay_minutes" default:"0"`
+	DisabledProjectRuntimeDelay bool     `mapstructure:"disabled_project_runtime_delay" default:"false"`
 }
 
 // HistoricalStartConfig the percentile offset between a run's scheduled_at and when its task actually started, over the last N runs.

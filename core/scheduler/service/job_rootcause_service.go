@@ -523,6 +523,12 @@ func (s *JobRootCauseService) suppressAlert(reason scheduler.RootCauseReasonDeta
 		}
 	}
 
+	if reason.Reason == scheduler.TierRuntimeDelay &&
+		reason.DelayScope == scheduler.DelayScopeProject &&
+		s.config.AlertSuppression.DisabledProjectRuntimeDelay {
+		return true
+	}
+
 	if !isDelayMeasuredReason(reason.Reason) {
 		return false
 	}

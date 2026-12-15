@@ -28,6 +28,9 @@ import (
 
 const (
 	pageLimit = 99999
+	// lastRunPageLimit fetches a small batch instead of 1 when ExcludeCustomBackfill is enabled,
+	// so OnlyLastRun will also skip recent custom-backfill runs (which carry execution_date = now)
+	lastRunPageLimit = 10
 )
 
 type airflowRequest struct {
@@ -257,16 +260,22 @@ func classifyAirflowError(err error) string {
 	return "other"
 }
 
-func getJobRuns(res DagRunListResponse, spec *cron.ScheduleSpec) ([]*scheduler.JobRunStatus, error) {
+func getJobRuns(res DagRunListResponse, spec *cron.ScheduleSpec, onlyLastRun, excludeCustomBackfill bool) ([]*scheduler.JobRunStatus, error) {
 	var jobRunList []*scheduler.JobRunStatus
 	if res.TotalEntries > pageLimit {
 		return jobRunList, errors.InternalError(EntityAirflow, "total number of entries exceed page limit", nil)
 	}
 	for _, dag := range res.DagRuns {
+		if excludeCustomBackfill && scheduler.IsCustomBackfillRunID(dag.DagRunID) {
+			continue
+		}
 		scheduledAt := spec.Next(dag.ExecutionDate)
 		jobRunStatus, _ := scheduler.JobRunStatusFrom(scheduledAt, dag.State)
 		// use multi error to collect errors and proceed
 		jobRunList = append(jobRunList, &jobRunStatus)
+		if onlyLastRun {
+			break
+		}
 	}
 	return jobRunList, nil
 }

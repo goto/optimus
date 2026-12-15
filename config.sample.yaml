@@ -280,6 +280,7 @@ features:
   enable_v2_sensor: false
   enable_v3_sensor: false
   enable_ignore_old_schedule_runs_sensor: false
+  enable_ignore_custom_backfill_runs_sensor: false
   enable_table_comment_with_metadata: false
 
 # where to load transformer/hook plugin binaries from

@@ -376,7 +376,7 @@ func (w *ReplayWorker) clearPendingRuns(ctx context.Context, jobCron *cron.Sched
 
 	// ClearBatch resets every dag run whose execution_date falls inside the requested range,
 	// so a custom backfill run must never end up inside a batch range.
-	//Fetch the custom backfill runs in the window once and split the batches around them.
+	// Fetch the custom backfill runs in the window once and split the batches around them.
 	var customBackfillDates []time.Time
 	if len(pendingRuns) > 1 {
 		var err error

@@ -1681,6 +1681,78 @@ func TestJobRunService(t *testing.T) {
 			assert.Nil(t, err)
 			assert.Equal(t, runs, returnedRuns)
 		})
+		t.Run("should set ExcludeCustomBackfill on scheduler criteria when EnableIgnoreCustomBackfillRunsSensor is enabled", func(t *testing.T) {
+			tnnt, _ := tenant.NewTenant(projName.String(), namespaceName.String())
+			features := config.FeaturesConfig{
+				EnableIgnoreCustomBackfillRunsSensor: true,
+			}
+			job := scheduler.Job{
+				Name:   jobName,
+				Tenant: tnnt,
+				Task:   &task,
+			}
+			jobWithDetails := scheduler.JobWithDetails{
+				Job: &job,
+				JobMetadata: &scheduler.JobMetadata{
+					Version: 1,
+				},
+				Schedule: &scheduler.Schedule{
+					StartDate: startDate.Add(-time.Hour * 24),
+					EndDate:   nil,
+					Interval:  "0 12 * * *",
+				},
+			}
+
+			scheduleStartDate, _ := time.Parse(time.RFC3339, "2022-03-20T12:00:00+00:00")
+			inputCriteria := &scheduler.JobRunsCriteria{
+				Name:      "sample_select",
+				StartDate: scheduleStartDate,
+				EndDate:   endDate,
+			}
+			expectedSchedulerCriteria := &scheduler.JobRunsCriteria{
+				Name:                  "sample_select",
+				StartDate:             scheduleStartDate,
+				EndDate:               endDate,
+				ExcludeCustomBackfill: true,
+			}
+
+			projectGetter := new(mockProjectGetter)
+			projectGetter.On("Get", ctx, projName).Return(project, nil)
+			defer projectGetter.AssertExpectations(t)
+
+			jobRepo := new(JobRepository)
+			jobRepo.On("GetJobDetails", ctx, projName, jobName).Return(&jobWithDetails, nil).Twice()
+			defer jobRepo.AssertExpectations(t)
+
+			runsFromScheduler, err := mockGetJobRuns(5, startDate, jobWithDetails.Schedule.Interval, scheduler.StateSuccess)
+			assert.NoError(t, err)
+
+			sch := new(mockScheduler)
+			sch.On("GetJobRuns", ctx, tnnt, expectedSchedulerCriteria, jobCron).Return(runsFromScheduler, nil).Once()
+			sch.On("GetJobRuns", ctx, tnnt, &scheduler.JobRunsCriteria{
+				Name:                  "sample_select",
+				OnlyLastRun:           true,
+				ExcludeCustomBackfill: true,
+			}, jobCron).Return(runsFromScheduler[:1], nil).Once()
+			defer sch.AssertExpectations(t)
+
+			jobRunRepo := new(mockJobRunRepository)
+			jobRunRepo.On("GetLatestRun", ctx, projName, jobName, (*scheduler.State)(nil)).Return((*scheduler.JobRun)(nil), errors.NotFound("DB", "nothing found")).Once()
+			defer jobRunRepo.AssertExpectations(t)
+
+			runService := service.NewJobRunService(logger, jobRepo, jobRunRepo, nil, nil, nil, sch, nil, nil, nil, projectGetter, features, nil, nil)
+
+			returnedRuns, _, err := runService.GetJobRuns(ctx, projName, jobName, inputCriteria)
+			assert.NoError(t, err)
+			assert.Equal(t, runsFromScheduler, returnedRuns)
+
+			lastRuns, _, err := runService.GetJobRuns(ctx, projName, jobName, &scheduler.JobRunsCriteria{
+				Name:        "sample_select",
+				OnlyLastRun: true,
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, runsFromScheduler[:1], lastRuns)
+		})
 		t.Run("should able to get job runs with ignoring old schedule changes", func(t *testing.T) {
 			tnnt, _ := tenant.NewTenant(projName.String(), namespaceName.String())
 			features := config.FeaturesConfig{

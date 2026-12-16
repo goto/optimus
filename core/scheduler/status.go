@@ -311,11 +311,12 @@ func (j JobRunStatusList) String() string {
 
 // JobRunsCriteria represents the filter condition to get run status from scheduler
 type JobRunsCriteria struct {
-	Name        string
-	StartDate   time.Time
-	EndDate     time.Time
-	Filter      []string
-	OnlyLastRun bool
+	Name                  string
+	StartDate             time.Time
+	EndDate               time.Time
+	Filter                []string
+	OnlyLastRun           bool
+	ExcludeCustomBackfill bool
 }
 
 func (c *JobRunsCriteria) ExecutionStart(cron *cron.ScheduleSpec) time.Time {

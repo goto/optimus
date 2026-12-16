@@ -2,6 +2,7 @@ package airflow //nolint:testpackage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,13 +14,18 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/goto/salt/log"
 	"github.com/prometheus/client_golang/prometheus"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/goto/optimus/config"
+	"github.com/goto/optimus/core/scheduler"
+	"github.com/goto/optimus/core/tenant"
+	"github.com/goto/optimus/internal/lib/cron"
 )
 
 func counterValue(t *testing.T, counter prometheus.Counter) float64 {
@@ -296,4 +302,246 @@ func (timeoutError) Temporary() bool { return true }
 func testSchedulerAuth(serverURL string) SchedulerAuth {
 	host := strings.TrimPrefix(strings.TrimPrefix(serverURL, "https://"), "http://")
 	return SchedulerAuth{host: host, token: "user:pass"}
+}
+
+type stubProjectGetter struct {
+	project *tenant.Project
+}
+
+func (s stubProjectGetter) Get(_ context.Context, _ tenant.ProjectName) (*tenant.Project, error) {
+	return s.project, nil
+}
+
+type stubSecretGetter struct {
+	secret *tenant.PlainTextSecret
+}
+
+func (s stubSecretGetter) Get(_ context.Context, _ tenant.ProjectName, _, _ string) (*tenant.PlainTextSecret, error) {
+	return s.secret, nil
+}
+
+func newTestAirflowScheduler(t *testing.T, serverURL string) (*Scheduler, tenant.Tenant) {
+	t.Helper()
+
+	tnnt, err := tenant.NewTenant("proj", "ns")
+	require.NoError(t, err)
+
+	project, err := tenant.NewProject("proj", map[string]string{
+		tenant.ProjectSchedulerHost:  serverURL,
+		tenant.ProjectStoragePathKey: "gs://some-bucket",
+	}, map[string]string{})
+	require.NoError(t, err)
+
+	secret, err := tenant.NewPlainTextSecret(tenant.SecretSchedulerAuth, "user:pass")
+	require.NoError(t, err)
+
+	client := NewAirflowClient(config.AirflowClientConfig{RetryMax: 1, RetryBackoffMs: 1})
+	sch := NewScheduler(log.NewNoop(), nil, client, nil, stubProjectGetter{project: project}, stubSecretGetter{secret: secret})
+	return sch, tnnt
+}
+
+func TestSchedulerGetJobRunsFiltersCustomBackfillRuns(t *testing.T) {
+	jobCron, err := cron.ParseCronSchedule("0 * * * *")
+	require.NoError(t, err)
+
+	t.Run("windowed query skips custom backfill runs when ExcludeCustomBackfill is true", func(t *testing.T) {
+		var receivedReq DagRunRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/"+dagStatusBatchURL, r.URL.Path)
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&receivedReq))
+
+			resp := DagRunListResponse{
+				TotalEntries: 5,
+				DagRuns: []DagRun{
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "scheduled__2026-12-15T07:00:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC),
+						State:         "success",
+						RunType:       "scheduled",
+					},
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "custom-backfill_9f7b0d4e-6b3a-4c11-8f2e-1d2b3c4d5e6f__2026-12-15T07:05:23+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 7, 5, 23, 0, time.UTC),
+						State:         "failed",
+						RunType:       "manual",
+					},
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "custom-backfill_1a2b3c4d-6b3a-4c11-8f2e-1d2b3c4d5e6f__2026-12-15T08:12:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 8, 12, 0, 0, time.UTC),
+						State:         "success",
+						RunType:       "manual",
+					},
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "replayed__2026-12-15T09:00:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC),
+						State:         "success",
+						RunType:       "manual",
+					},
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "manual__2026-12-15T10:00:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+						State:         "running",
+						RunType:       "manual",
+					},
+				},
+			}
+			w.WriteHeader(http.StatusOK)
+			require.NoError(t, json.NewEncoder(w).Encode(resp))
+		}))
+		t.Cleanup(srv.Close)
+
+		sch, tnnt := newTestAirflowScheduler(t, srv.URL)
+		criteria := &scheduler.JobRunsCriteria{
+			Name:                  "upstream_job",
+			StartDate:             time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC),
+			EndDate:               time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC),
+			ExcludeCustomBackfill: true,
+		}
+
+		runs, err := sch.GetJobRuns(context.Background(), tnnt, criteria, jobCron)
+		require.NoError(t, err)
+		assert.Equal(t, pageLimit, receivedReq.PageLimit)
+		assert.Equal(t, []*scheduler.JobRunStatus{
+			{
+				ScheduledAt: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC),
+				State:       scheduler.StateSuccess,
+			},
+			{
+				ScheduledAt: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+				State:       scheduler.StateSuccess,
+			},
+			{
+				ScheduledAt: time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC),
+				State:       scheduler.StateRunning,
+			},
+		}, runs)
+	})
+
+	t.Run("preserves legacy behavior when ExcludeCustomBackfill is false", func(t *testing.T) {
+		var receivedReq DagRunRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&receivedReq))
+
+			resp := DagRunListResponse{
+				TotalEntries: 1,
+				DagRuns: []DagRun{
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "custom-backfill_9f7b0d4e-6b3a-4c11-8f2e-1d2b3c4d5e6f__2026-12-15T10:30:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC),
+						State:         "running",
+					},
+				},
+			}
+			w.WriteHeader(http.StatusOK)
+			require.NoError(t, json.NewEncoder(w).Encode(resp))
+		}))
+		t.Cleanup(srv.Close)
+
+		sch, tnnt := newTestAirflowScheduler(t, srv.URL)
+		runs, err := sch.GetJobRuns(context.Background(), tnnt, &scheduler.JobRunsCriteria{
+			Name:                  "upstream_job",
+			OnlyLastRun:           true,
+			ExcludeCustomBackfill: false,
+		}, jobCron)
+		require.NoError(t, err)
+		assert.Equal(t, 1, receivedReq.PageLimit)
+		assert.Equal(t, []*scheduler.JobRunStatus{
+			{
+				ScheduledAt: time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC),
+				State:       scheduler.StateRunning,
+			},
+		}, runs)
+	})
+
+	t.Run("OnlyLastRun skips recent custom backfills and returns the latest non-backfill run when ExcludeCustomBackfill is true", func(t *testing.T) {
+		var receivedReq DagRunRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&receivedReq))
+
+			resp := DagRunListResponse{
+				TotalEntries: 4,
+				DagRuns: []DagRun{
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "custom-backfill_9f7b0d4e-6b3a-4c11-8f2e-1d2b3c4d5e6f__2026-12-15T10:30:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC),
+						State:         "running",
+					},
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "custom-backfill_1a2b3c4d-6b3a-4c11-8f2e-1d2b3c4d5e6f__2026-12-15T09:15:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 9, 15, 0, 0, time.UTC),
+						State:         "failed",
+					},
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "scheduled__2026-12-15T08:00:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC),
+						State:         "success",
+					},
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "scheduled__2026-12-15T07:00:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 7, 0, 0, 0, time.UTC),
+						State:         "success",
+					},
+				},
+			}
+			w.WriteHeader(http.StatusOK)
+			require.NoError(t, json.NewEncoder(w).Encode(resp))
+		}))
+		t.Cleanup(srv.Close)
+
+		sch, tnnt := newTestAirflowScheduler(t, srv.URL)
+		criteria := &scheduler.JobRunsCriteria{
+			Name:                  "upstream_job",
+			OnlyLastRun:           true,
+			ExcludeCustomBackfill: true,
+		}
+
+		runs, err := sch.GetJobRuns(context.Background(), tnnt, criteria, jobCron)
+		require.NoError(t, err)
+		assert.Equal(t, "-execution_date", receivedReq.OrderBy)
+		assert.Equal(t, 10, receivedReq.PageLimit)
+		assert.Equal(t, []*scheduler.JobRunStatus{
+			{
+				ScheduledAt: time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC),
+				State:       scheduler.StateSuccess,
+			},
+		}, runs)
+	})
+
+	t.Run("OnlyLastRun returns empty slice when only custom backfill runs exist and ExcludeCustomBackfill is true", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			resp := DagRunListResponse{
+				TotalEntries: 1,
+				DagRuns: []DagRun{
+					{
+						DagID:         "upstream_job",
+						DagRunID:      "custom-backfill_9f7b0d4e-6b3a-4c11-8f2e-1d2b3c4d5e6f__2026-12-15T10:30:00+00:00",
+						ExecutionDate: time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC),
+						State:         "success",
+					},
+				},
+			}
+			w.WriteHeader(http.StatusOK)
+			require.NoError(t, json.NewEncoder(w).Encode(resp))
+		}))
+		t.Cleanup(srv.Close)
+
+		sch, tnnt := newTestAirflowScheduler(t, srv.URL)
+		runs, err := sch.GetJobRuns(context.Background(), tnnt, &scheduler.JobRunsCriteria{
+			Name:                  "upstream_job",
+			OnlyLastRun:           true,
+			ExcludeCustomBackfill: true,
+		}, jobCron)
+		require.NoError(t, err)
+		assert.Empty(t, runs)
+	})
 }

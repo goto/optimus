@@ -310,6 +310,7 @@ func (s *JobRunService) GetJobRuns(ctx context.Context, projectName tenant.Proje
 
 	expectedRuns := getExpectedRuns(jobCron, criteria.StartDate, criteria.EndDate)
 
+	criteria.ExcludeCustomBackfill = s.features.EnableIgnoreCustomBackfillRunsSensor
 	actualRuns, err := s.scheduler.GetJobRuns(ctx, jobWithDetails.Job.Tenant, &criteria, jobCron)
 	if err != nil {
 		s.l.Error("unable to get job runs from airflow err: %s", err)
@@ -426,9 +427,10 @@ func (s *JobRunService) getJobRunsWithSchedule(ctx context.Context, job *schedul
 
 	// create a new job query criteria for old schedule runs
 	oldRunCriteria := &scheduler.JobRunsCriteria{
-		Name:      job.Name.String(),
-		StartDate: oldStartTime,
-		EndDate:   oldEndTime,
+		Name:                  job.Name.String(),
+		StartDate:             oldStartTime,
+		EndDate:               oldEndTime,
+		ExcludeCustomBackfill: s.features.EnableIgnoreCustomBackfillRunsSensor,
 	}
 
 	actualOldRuns, err := s.scheduler.GetJobRuns(ctx, job.Tenant, oldRunCriteria, oldJobCron)
@@ -460,7 +462,9 @@ func (s *JobRunService) getLastRun(ctx context.Context, tnnt tenant.Tenant, requ
 	s.l.Warn(msg)
 	c2 := 0
 	var airflowResp scheduler.JobRunStatusList
-	runs, err2 := s.scheduler.GetJobRuns(ctx, tnnt, requestCriteria, jobCron)
+	criteria := *requestCriteria
+	criteria.ExcludeCustomBackfill = s.features.EnableIgnoreCustomBackfillRunsSensor
+	runs, err2 := s.scheduler.GetJobRuns(ctx, tnnt, &criteria, jobCron)
 	if err2 == nil {
 		airflowResp = runs
 		c2 = airflowResp.GetSuccessRuns()

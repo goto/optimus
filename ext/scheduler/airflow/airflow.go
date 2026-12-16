@@ -488,7 +488,7 @@ func (s *Scheduler) GetJobRuns(ctx context.Context, tnnt tenant.Tenant, jobQuery
 		return nil, errors.Wrap(EntityAirflow, fmt.Sprintf("json error on parsing airflow dag runs: %s", string(resp)), err)
 	}
 
-	return getJobRuns(dagRunList, jobCron)
+	return getJobRuns(dagRunList, jobCron, jobQuery.OnlyLastRun, jobQuery.ExcludeCustomBackfill)
 }
 
 func (s *Scheduler) GetJobRunsForReplay(ctx context.Context, tnnt tenant.Tenant, jobQuery *scheduler.JobRunsCriteria, jobCron *cron.ScheduleSpec) ([]*scheduler.JobRunStatus, error) {
@@ -616,10 +616,14 @@ func (s *Scheduler) UpdateJobState(ctx context.Context, project tenant.ProjectNa
 
 func getDagRunRequest(jobQuery *scheduler.JobRunsCriteria, jobCron *cron.ScheduleSpec) DagRunRequest {
 	if jobQuery.OnlyLastRun {
+		limit := 1
+		if jobQuery.ExcludeCustomBackfill {
+			limit = lastRunPageLimit
+		}
 		return DagRunRequest{
 			OrderBy:    "-execution_date",
 			PageOffset: 0,
-			PageLimit:  1,
+			PageLimit:  limit,
 			DagIds:     []string{jobQuery.Name},
 		}
 	}

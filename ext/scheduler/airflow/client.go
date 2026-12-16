@@ -313,6 +313,7 @@ func getJobRunsWithDetails(res DagRunListResponse, spec *cron.ScheduleSpec) ([]*
 			ExternalTrigger: dag.ExternalTrigger,
 			DagRunID:        dag.DagRunID,
 			DagID:           dag.DagID,
+			ExecutionDate:   dag.ExecutionDate,
 		})
 	}
 	return jobRunList, nil

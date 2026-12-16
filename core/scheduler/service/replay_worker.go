@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -373,20 +374,99 @@ func (w *ReplayWorker) clearPendingRuns(ctx context.Context, jobCron *cron.Sched
 		return nil
 	}
 
+	// ClearBatch resets every dag run whose execution_date falls inside the
+	// requested range. Off-schedule runs (e.g. custom backfills created at an
+	// arbitrary time) must therefore never end up inside a batch range, so fetch
+	// them once and split the batches around them. A single pending run clears an
+	// exact logical time and cannot cover one, so no lookup is needed.
+	var offScheduleDates []time.Time
+	if len(pendingRuns) > 1 {
+		var err error
+		if offScheduleDates, err = w.fetchOffScheduleExecutionDates(ctx, jobCron, replayReq, pendingRuns); err != nil {
+			return err
+		}
+	}
+
+	for _, batch := range splitClearBatches(jobCron, pendingRuns, offScheduleDates) {
+		if err := w.clearBatchRange(ctx, jobCron, replayReq, batch.start, batch.end); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fetchOffScheduleExecutionDates returns the execution dates of the dag runs in the
+// clear window that do not sit on the job's cron grid (custom backfill, manual
+// trigger at an arbitrary time, ...).
+//
+// The window mirrors the clear range: pending runs sit on the cron grid, so
+// JobRunsCriteria maps StartDate/EndDate onto exactly
+// [logical time of the first run, logical time of the last run]
+// (ExecutionStart = Prev(StartDate), ExecutionEndDate = Prev(EndDate)).
+func (w *ReplayWorker) fetchOffScheduleExecutionDates(ctx context.Context, jobCron *cron.ScheduleSpec, replayReq *scheduler.Replay, pendingRuns []*scheduler.JobRunStatus) ([]time.Time, error) {
+	criteria := &scheduler.JobRunsCriteria{
+		Name:      replayReq.JobName().String(),
+		StartDate: pendingRuns[0].ScheduledAt,
+		EndDate:   pendingRuns[len(pendingRuns)-1].ScheduledAt,
+	}
+	runs, err := w.scheduler.GetJobRunsWithDetails(ctx, replayReq.Tenant(), criteria, jobCron)
+	if err != nil {
+		w.logger.Error("[ReplayID: %s] unable to fetch runs to split clear batches: %s", replayReq.ID(), err)
+		return nil, errors.WrapIfErr(scheduler.EntityReplay, "unable to fetch runs to split clear batches", err)
+	}
+
+	var offScheduleDates []time.Time
+	for _, run := range runs {
+		if run.IsOffSchedule(jobCron) {
+			w.logger.Info("[ReplayID: %s] found off-schedule run with execution date %s, clear batches will be split around it", replayReq.ID(), run.ExecutionDate)
+			offScheduleDates = append(offScheduleDates, run.ExecutionDate)
+		}
+	}
+	return offScheduleDates, nil
+}
+
+type clearBatch struct {
+	start *scheduler.JobRunStatus
+	end   *scheduler.JobRunStatus
+}
+
+// splitClearBatches groups cron-adjacent pending runs into clear batches, the way
+// clearPendingRuns did before, except that a batch is never extended across an
+// off-schedule execution date: if one falls strictly between the logical times of
+// two adjacent runs, the batch is flushed and a new one starts, so that no
+// ClearBatch range covers that date.
+func splitClearBatches(jobCron *cron.ScheduleSpec, pendingRuns []*scheduler.JobRunStatus, offScheduleDates []time.Time) []clearBatch {
+	sortedDates := make([]time.Time, len(offScheduleDates))
+	copy(sortedDates, offScheduleDates)
+	sort.Slice(sortedDates, func(i, j int) bool { return sortedDates[i].Before(sortedDates[j]) })
+
+	var batches []clearBatch
 	batchStart := pendingRuns[0]
 	batchEnd := pendingRuns[0]
 	for _, run := range pendingRuns[1:] {
-		if jobCron.Next(batchEnd.ScheduledAt).Equal(run.ScheduledAt) {
+		if jobCron.Next(batchEnd.ScheduledAt).Equal(run.ScheduledAt) && !blockedByOffScheduleRun(jobCron, batchEnd, run, sortedDates) {
 			batchEnd = run
 			continue
 		}
-		if err := w.clearBatchRange(ctx, jobCron, replayReq, batchStart, batchEnd); err != nil {
-			return err
-		}
+		batches = append(batches, clearBatch{start: batchStart, end: batchEnd})
 		batchStart = run
 		batchEnd = run
 	}
-	return w.clearBatchRange(ctx, jobCron, replayReq, batchStart, batchEnd)
+	return append(batches, clearBatch{start: batchStart, end: batchEnd})
+}
+
+// blockedByOffScheduleRun reports whether an off-schedule execution date falls
+// strictly between the logical times of two cron-adjacent runs. Off-schedule dates
+// never coincide with a grid point, so strict comparisons are enough.
+func blockedByOffScheduleRun(jobCron *cron.ScheduleSpec, batchEnd, run *scheduler.JobRunStatus, sortedOffScheduleDates []time.Time) bool {
+	endLogicalTime := batchEnd.GetLogicalTime(jobCron)
+	nextLogicalTime := run.GetLogicalTime(jobCron)
+	for _, executionDate := range sortedOffScheduleDates {
+		if endLogicalTime.Before(executionDate) && executionDate.Before(nextLogicalTime) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *ReplayWorker) clearBatchRange(ctx context.Context, jobCron *cron.ScheduleSpec, replayReq *scheduler.Replay, startRun, endRun *scheduler.JobRunStatus) error {

@@ -454,3 +454,39 @@ func TestStatus(t *testing.T) {
 		assert.ElementsMatch(t, expectedRuns, runs)
 	})
 }
+
+func TestJobRunWithDetailsIsOffSchedule(t *testing.T) {
+	jobCronStr := "0 12 * * *"
+	jobCron, err := cron.ParseCronSchedule(jobCronStr)
+	assert.NoError(t, err)
+
+	onSchedule := time.Date(2023, 1, 2, 12, 0, 0, 0, time.UTC) // exactly on the grid
+	offScheduleHours := onSchedule.Add(-6 * time.Hour)         // middle of the interval
+	offScheduleSeconds := onSchedule.Add(-1 * time.Second)     // just before the grid point
+	beforeWindow := onSchedule.Add(-25 * time.Hour)            // previous slot minus an hour
+	afterWindow := onSchedule.Add(23 * time.Hour)              // next slot minus an hour
+
+	t.Run("should detect execution dates that are not on the cron grid", func(t *testing.T) {
+		run := scheduler.JobRunWithDetails{ExecutionDate: offScheduleHours}
+		assert.True(t, run.IsOffSchedule(jobCron))
+
+		run = scheduler.JobRunWithDetails{ExecutionDate: offScheduleSeconds}
+		assert.True(t, run.IsOffSchedule(jobCron))
+
+		run = scheduler.JobRunWithDetails{ExecutionDate: beforeWindow}
+		assert.True(t, run.IsOffSchedule(jobCron))
+
+		run = scheduler.JobRunWithDetails{ExecutionDate: afterWindow}
+		assert.True(t, run.IsOffSchedule(jobCron))
+	})
+
+	t.Run("should accept execution dates that sit on the cron grid", func(t *testing.T) {
+		run := scheduler.JobRunWithDetails{ExecutionDate: onSchedule}
+		assert.False(t, run.IsOffSchedule(jobCron))
+	})
+
+	t.Run("should not classify unknown execution date as off-schedule", func(t *testing.T) {
+		run := scheduler.JobRunWithDetails{}
+		assert.False(t, run.IsOffSchedule(jobCron))
+	})
+}

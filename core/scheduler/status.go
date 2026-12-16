@@ -117,10 +117,28 @@ type JobRunWithDetails struct {
 	ExternalTrigger bool
 	DagRunID        string
 	DagID           string
+	// ExecutionDate is the raw execution_date the scheduler (Airflow) reported for
+	// the run. Unlike ScheduledAt it is not snapped to the job's cron grid, so it
+	// can be off-schedule for runs created at an arbitrary time (e.g. custom
+	// backfills via CreateRun).
+	ExecutionDate time.Time
 }
 
 func (j JobRunWithDetails) GetState() State {
 	return j.State
+}
+
+// IsOffSchedule reports whether the run's execution date does not land on the
+// job's cron grid. It mirrors the filter in getJobRunsForReplay
+// (ext/scheduler/airflow/client.go): spec.Prev(spec.Next(e)) != e means the
+// execution date was created with some other interval (custom backfill, manual
+// trigger at an arbitrary time). Keep the predicate identical to that filter.
+func (j JobRunWithDetails) IsOffSchedule(jobCron *cron.ScheduleSpec) bool {
+	if jobCron == nil || j.ExecutionDate.IsZero() {
+		return false
+	}
+	executionDate := j.ExecutionDate.UTC()
+	return !jobCron.Prev(jobCron.Next(executionDate)).Equal(executionDate)
 }
 
 type JobRunDetailsList []*JobRunWithDetails

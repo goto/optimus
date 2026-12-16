@@ -374,20 +374,18 @@ func (w *ReplayWorker) clearPendingRuns(ctx context.Context, jobCron *cron.Sched
 		return nil
 	}
 
-	// ClearBatch resets every dag run whose execution_date falls inside the
-	// requested range. Off-schedule runs (e.g. custom backfills created at an
-	// arbitrary time) must therefore never end up inside a batch range, so fetch
-	// them once and split the batches around them. A single pending run clears an
-	// exact logical time and cannot cover one, so no lookup is needed.
-	var offScheduleDates []time.Time
+	// ClearBatch resets every dag run whose execution_date falls inside the requested range,
+	// so a custom backfill run must never end up inside a batch range.
+	//Fetch the custom backfill runs in the window once and split the batches around them.
+	var customBackfillDates []time.Time
 	if len(pendingRuns) > 1 {
 		var err error
-		if offScheduleDates, err = w.fetchOffScheduleExecutionDates(ctx, jobCron, replayReq, pendingRuns); err != nil {
+		if customBackfillDates, err = w.fetchCustomBackfillExecutionDates(ctx, jobCron, replayReq, pendingRuns); err != nil {
 			return err
 		}
 	}
 
-	for _, batch := range splitClearBatches(jobCron, pendingRuns, offScheduleDates) {
+	for _, batch := range splitClearBatches(jobCron, pendingRuns, customBackfillDates) {
 		if err := w.clearBatchRange(ctx, jobCron, replayReq, batch.start, batch.end); err != nil {
 			return err
 		}
@@ -395,15 +393,7 @@ func (w *ReplayWorker) clearPendingRuns(ctx context.Context, jobCron *cron.Sched
 	return nil
 }
 
-// fetchOffScheduleExecutionDates returns the execution dates of the dag runs in the
-// clear window that do not sit on the job's cron grid (custom backfill, manual
-// trigger at an arbitrary time, ...).
-//
-// The window mirrors the clear range: pending runs sit on the cron grid, so
-// JobRunsCriteria maps StartDate/EndDate onto exactly
-// [logical time of the first run, logical time of the last run]
-// (ExecutionStart = Prev(StartDate), ExecutionEndDate = Prev(EndDate)).
-func (w *ReplayWorker) fetchOffScheduleExecutionDates(ctx context.Context, jobCron *cron.ScheduleSpec, replayReq *scheduler.Replay, pendingRuns []*scheduler.JobRunStatus) ([]time.Time, error) {
+func (w *ReplayWorker) fetchCustomBackfillExecutionDates(ctx context.Context, jobCron *cron.ScheduleSpec, replayReq *scheduler.Replay, pendingRuns []*scheduler.JobRunStatus) ([]time.Time, error) {
 	criteria := &scheduler.JobRunsCriteria{
 		Name:      replayReq.JobName().String(),
 		StartDate: pendingRuns[0].ScheduledAt,
@@ -415,14 +405,14 @@ func (w *ReplayWorker) fetchOffScheduleExecutionDates(ctx context.Context, jobCr
 		return nil, errors.WrapIfErr(scheduler.EntityReplay, "unable to fetch runs to split clear batches", err)
 	}
 
-	var offScheduleDates []time.Time
+	var customBackfillDates []time.Time
 	for _, run := range runs {
-		if run.IsOffSchedule(jobCron) {
-			w.logger.Info("[ReplayID: %s] found off-schedule run with execution date %s, clear batches will be split around it", replayReq.ID(), run.ExecutionDate)
-			offScheduleDates = append(offScheduleDates, run.ExecutionDate)
+		if scheduler.IsCustomBackfillRunID(run.DagRunID) {
+			w.logger.Info("[ReplayID: %s] found custom backfill run %s with execution date %s, clear batches will be split around it", replayReq.ID(), run.DagRunID, run.ExecutionDate)
+			customBackfillDates = append(customBackfillDates, run.ExecutionDate)
 		}
 	}
-	return offScheduleDates, nil
+	return customBackfillDates, nil
 }
 
 type clearBatch struct {
@@ -430,21 +420,16 @@ type clearBatch struct {
 	end   *scheduler.JobRunStatus
 }
 
-// splitClearBatches groups cron-adjacent pending runs into clear batches, the way
-// clearPendingRuns did before, except that a batch is never extended across an
-// off-schedule execution date: if one falls strictly between the logical times of
-// two adjacent runs, the batch is flushed and a new one starts, so that no
-// ClearBatch range covers that date.
-func splitClearBatches(jobCron *cron.ScheduleSpec, pendingRuns []*scheduler.JobRunStatus, offScheduleDates []time.Time) []clearBatch {
-	sortedDates := make([]time.Time, len(offScheduleDates))
-	copy(sortedDates, offScheduleDates)
+func splitClearBatches(jobCron *cron.ScheduleSpec, pendingRuns []*scheduler.JobRunStatus, customBackfillDates []time.Time) []clearBatch {
+	sortedDates := make([]time.Time, len(customBackfillDates))
+	copy(sortedDates, customBackfillDates)
 	sort.Slice(sortedDates, func(i, j int) bool { return sortedDates[i].Before(sortedDates[j]) })
 
 	var batches []clearBatch
 	batchStart := pendingRuns[0]
 	batchEnd := pendingRuns[0]
 	for _, run := range pendingRuns[1:] {
-		if jobCron.Next(batchEnd.ScheduledAt).Equal(run.ScheduledAt) && !blockedByOffScheduleRun(jobCron, batchEnd, run, sortedDates) {
+		if jobCron.Next(batchEnd.ScheduledAt).Equal(run.ScheduledAt) && !blockedByCustomBackfillRun(jobCron, batchEnd, run, sortedDates) {
 			batchEnd = run
 			continue
 		}
@@ -455,13 +440,14 @@ func splitClearBatches(jobCron *cron.ScheduleSpec, pendingRuns []*scheduler.JobR
 	return append(batches, clearBatch{start: batchStart, end: batchEnd})
 }
 
-// blockedByOffScheduleRun reports whether an off-schedule execution date falls
-// strictly between the logical times of two cron-adjacent runs. Off-schedule dates
-// never coincide with a grid point, so strict comparisons are enough.
-func blockedByOffScheduleRun(jobCron *cron.ScheduleSpec, batchEnd, run *scheduler.JobRunStatus, sortedOffScheduleDates []time.Time) bool {
+// blockedByCustomBackfillRun reports whether a custom backfill execution date
+// falls strictly between the logical times of two cron-adjacent runs. A custom
+// backfill execution date never coincides with a grid point (Airflow enforces
+// unique (dag_id, execution_date)), so strict comparisons are enough.
+func blockedByCustomBackfillRun(jobCron *cron.ScheduleSpec, batchEnd, run *scheduler.JobRunStatus, sortedCustomBackfillDates []time.Time) bool {
 	endLogicalTime := batchEnd.GetLogicalTime(jobCron)
 	nextLogicalTime := run.GetLogicalTime(jobCron)
-	for _, executionDate := range sortedOffScheduleDates {
+	for _, executionDate := range sortedCustomBackfillDates {
 		if endLogicalTime.Before(executionDate) && executionDate.Before(nextLogicalTime) {
 			return true
 		}

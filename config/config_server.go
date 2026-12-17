@@ -151,9 +151,11 @@ type PotentialSLABreachConfig struct {
 	DedupImpactedJobs bool `mapstructure:"dedup_impacted_jobs" default:"false"`
 	// SubscriberMode stops this job from computing lineage: it reads the incidents the
 	// root-cause publisher persists and alerts the impacted teams as a final warning.
-	SubscriberMode          bool                    `mapstructure:"subscriber_mode" default:"false"`
-	DurationEstimatorConfig DurationEstimatorConfig `mapstructure:"duration_estimator_config"`
-	HistoricalStartConfig   HistoricalStartConfig   `mapstructure:"historical_start_config"`
+	SubscriberMode bool `mapstructure:"subscriber_mode" default:"false"`
+	// FinishedAlertWarningOnly caps potential-SLA breach alerts to WARNING when every impacted job in the alert has finished.
+	FinishedAlertWarningOnly bool                    `mapstructure:"finished_alert_warning_only" default:"true"`
+	DurationEstimatorConfig  DurationEstimatorConfig `mapstructure:"duration_estimator_config"`
+	HistoricalStartConfig    HistoricalStartConfig   `mapstructure:"historical_start_config"`
 }
 
 // RootCauseAlertConfig tunes the root-cause SLA breach publisher: the reason thresholds and

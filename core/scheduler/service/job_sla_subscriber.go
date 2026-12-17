@@ -111,7 +111,7 @@ func (s *JobSLAPredictorService) identifyFromIncidents(ctx context.Context, comb
 				}
 
 				impactedName := impacted.ProjectName.String() + "/" + impacted.JobName.String()
-				agg.Add(team, impactedName, rootCause, impacted.ProjectName.String(), reqConfig.Severity)
+				s.addToAggregator(agg, team, impactedName, rootCause, impacted.ProjectName.String(), reqConfig.Severity, impacted.IsFinished)
 
 				// the response carries the impacted run's own SLA deadline
 				state := *rootCause

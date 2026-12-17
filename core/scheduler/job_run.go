@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -248,12 +249,16 @@ type SLABreachCombo struct {
 // BreachAlertAggregator groups breaches into one alert per deduplication key, in
 // insertion order so repeated evaluations emit alerts in a stable sequence.
 type BreachAlertAggregator struct {
-	alerts map[string]*PotentialSLABreachAlert
-	order  []string
+	alerts   map[string]*PotentialSLABreachAlert
+	finished map[string]alertFinishState
+	order    []string
 }
 
 func NewBreachAlertAggregator() *BreachAlertAggregator {
-	return &BreachAlertAggregator{alerts: map[string]*PotentialSLABreachAlert{}}
+	return &BreachAlertAggregator{
+		alerts:   map[string]*PotentialSLABreachAlert{},
+		finished: map[string]alertFinishState{},
+	}
 }
 
 // Add records that rootCause threatens impactedJob for team. Repeated calls for the
@@ -261,6 +266,14 @@ func NewBreachAlertAggregator() *BreachAlertAggregator {
 // THIRD_PARTY_DELAY drops scheduled_at from the key so every waiter on the same
 // sensor collapses to one incident.
 func (a *BreachAlertAggregator) Add(team, impactedJob string, rootCause *JobState, project, severity string) {
+	a.AddWithImpactedFinished(team, impactedJob, rootCause, project, severity, false)
+}
+
+// AddWithImpactedFinished is Add with the finished state the severity cap needs: whether
+// the impacted run has finished. An alert whose every impacted job has finished is capped
+// to WARNING — the impact is already final and no longer needs to page. A finished root
+// cause alone does not cap the alert, because the impacted jobs may still be at risk.
+func (a *BreachAlertAggregator) AddWithImpactedFinished(team, impactedJob string, rootCause *JobState, project, severity string, impactedFinished bool) {
 	scheduledKey := ""
 	if t := alertScheduledAt(rootCause); t != nil {
 		scheduledKey = t.UTC().Format(time.RFC3339)
@@ -283,14 +296,53 @@ func (a *BreachAlertAggregator) Add(team, impactedJob string, rootCause *JobStat
 		}
 		a.alerts[key] = alert
 		a.order = append(a.order, key)
-	} else if rootCause.Evidence.InducedDelay > alert.Evidence.InducedDelay {
-		alert.Evidence = rootCause.Evidence
-		alert.RelativeLevel = rootCause.RelativeLevel
-		alert.Status = rootCause.Status
+		a.finished[key] = alertFinishState{requestSeverity: severity, hasUnfinishedImpacted: !impactedFinished}
+	} else {
+		finished := a.finished[key]
+		// the strongest requested severity wins, so one capped call cannot
+		// downgrade an alert another call raised with CRITICAL
+		if severityRank(severity) > severityRank(finished.requestSeverity) {
+			finished.requestSeverity = severity
+			alert.Severity = severity
+		}
+		if !impactedFinished {
+			finished.hasUnfinishedImpacted = true
+		}
+		a.finished[key] = finished
+		if rootCause.Evidence.InducedDelay > alert.Evidence.InducedDelay {
+			alert.Evidence = rootCause.Evidence
+			alert.RelativeLevel = rootCause.RelativeLevel
+			alert.Status = rootCause.Status
+		}
 	}
 	if !slices.Contains(alert.ImpactedJobs, impactedJob) {
 		alert.ImpactedJobs = append(alert.ImpactedJobs, impactedJob)
 	}
+}
+
+type alertFinishState struct {
+	requestSeverity       string
+	hasUnfinishedImpacted bool
+}
+
+// severityRank orders severities so repeated Add calls keep the strongest requested one.
+// Unknown severities rank below WARNING: the adapter falls back to WARNING anyway.
+func severityRank(severity string) int {
+	switch strings.ToUpper(severity) {
+	case string(Critical):
+		return 3
+	case string(Warning):
+		return 2
+	default:
+		return 1
+	}
+}
+
+func capToWarning(severity string) string {
+	if strings.EqualFold(severity, string(Critical)) {
+		return string(Warning)
+	}
+	return severity
 }
 
 // alertScheduledAt is nil for THIRD_PARTY_DELAY: the waiter's schedule is not
@@ -309,7 +361,11 @@ func alertScheduledAt(rootCause *JobState) *time.Time {
 func (a *BreachAlertAggregator) Build() []*PotentialSLABreachAlert {
 	out := make([]*PotentialSLABreachAlert, 0, len(a.order))
 	for _, key := range a.order {
-		out = append(out, a.alerts[key])
+		alert := a.alerts[key]
+		if finished := a.finished[key]; !finished.hasUnfinishedImpacted {
+			alert.Severity = capToWarning(finished.requestSeverity)
+		}
+		out = append(out, alert)
 	}
 	return out
 }

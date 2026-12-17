@@ -92,6 +92,7 @@ func (p *Publisher) Evaluate(ev TargetEvaluation) []scheduler.RootCauseDetection
 		ProjectName: ev.Target.Tenant.ProjectName(),
 		JobName:     ev.Target.JobName,
 		ScheduledAt: targetRun.ScheduledAt,
+		IsFinished:  targetRun.IsFinished(),
 	}}
 
 	// the cause chain covers what the inferred-breach leaves are actually waiting on;

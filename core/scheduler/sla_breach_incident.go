@@ -354,6 +354,7 @@ type ImpactedJob struct {
 	ProjectName tenant.ProjectName
 	JobName     JobName
 	ScheduledAt time.Time
+	IsFinished  bool
 }
 
 type RootCauseDetection struct {

@@ -398,7 +398,7 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 			targetRun := target.TargetRun()
 			impactedFinished := targetRun != nil && targetRun.IsFinished()
 			for _, upstreamCause := range upstreamCauses {
-				agg.AddWithFinished(team, targetName.String(), upstreamCause, r.combo.ProjectName.String(), reqConfig.Severity,
+				s.addToAggregator(agg, team, targetName.String(), upstreamCause, r.combo.ProjectName.String(), reqConfig.Severity,
 					upstreamCause.JobRun.IsFinished(), impactedFinished)
 			}
 		}
@@ -415,6 +415,17 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 		}
 		s.potentialSLANotifier.SendPotentialSLABreach(alert)
 	}
+}
+
+// addToAggregator records one breach impact on the aggregator, applying the
+// finished-impact severity cap only when the config flag is on. With the flag off the
+// alert keeps the requested severity regardless of the finished states.
+func (s *JobSLAPredictorService) addToAggregator(agg *scheduler.BreachAlertAggregator, team, impactedJob string, rootCause *scheduler.JobState, project, severity string, causeFinished, impactedFinished bool) {
+	if !s.config.FinishedAlertWarningOnly {
+		agg.Add(team, impactedJob, rootCause, project, severity)
+		return
+	}
+	agg.AddWithFinished(team, impactedJob, rootCause, project, severity, causeFinished, impactedFinished)
 }
 
 // enrichBreachAlerts mirrors each root cause's safe-start evidence onto the alert's display

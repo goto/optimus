@@ -331,14 +331,14 @@ func TestIdentifySLABreachesBatchFinishedSeverityCap(t *testing.T) {
 	// job-C -> job-B -> job-A (target). job-C is the running-late cause;
 	// causeFinished gives job-C's run an end time, impactedFinished lets job-A's
 	// run finish past its SLA.
-	run := func(t *testing.T, causeFinished, impactedFinished bool, notifier *mockPotentialSLANotifier) {
+	run := func(t *testing.T, conf config.PotentialSLABreachConfig, causeFinished, impactedFinished bool, notifier *mockPotentialSLANotifier) {
 		t.Helper()
 		jobLineageFetcher := NewJobLineageFetcher(t)
 		durationEstimator := NewDurationEstimator(t)
 		jobDetailsGetter := NewJobDetailsGetter(t)
 		tenantGetter := new(TenantGetter)
 		tenantGetter.On("GetDetails", ctx, mock.Anything).Return(tenantWithDetails, nil).Maybe()
-		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{DamperCoeff: 1.0}, config.RootCauseConfig{},
+		svc := service.NewJobSLAPredictorService(l, conf, config.RootCauseConfig{},
 			nil, jobLineageFetcher, durationEstimator, jobDetailsGetter, notifier, tenantGetter, scheduledChangeGetter, nil, nil, nil, nil)
 
 		referenceTime := time.Now().UTC()
@@ -412,13 +412,16 @@ func TestIdentifySLABreachesBatchFinishedSeverityCap(t *testing.T) {
 		assert.Contains(t, res, "project-a/job-A")
 	}
 
+	capOn := config.PotentialSLABreachConfig{DamperCoeff: 1.0, FinishedAlertWarningOnly: true}
+	capOff := config.PotentialSLABreachConfig{DamperCoeff: 1.0}
+
 	t.Run("a finished cause caps the alert to WARNING", func(t *testing.T) {
 		notifier := new(mockPotentialSLANotifier)
 		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
 			return alert.RootCauseJob == "job-C" && alert.Severity == "WARNING"
 		})).Once()
 
-		run(t, true, false, notifier)
+		run(t, capOn, true, false, notifier)
 
 		notifier.AssertExpectations(t)
 	})
@@ -429,7 +432,7 @@ func TestIdentifySLABreachesBatchFinishedSeverityCap(t *testing.T) {
 			return alert.RootCauseJob == "job-C" && alert.Severity == "WARNING"
 		})).Once()
 
-		run(t, false, true, notifier)
+		run(t, capOn, false, true, notifier)
 
 		notifier.AssertExpectations(t)
 	})
@@ -440,7 +443,29 @@ func TestIdentifySLABreachesBatchFinishedSeverityCap(t *testing.T) {
 			return alert.RootCauseJob == "job-C" && alert.Severity == "CRITICAL"
 		})).Once()
 
-		run(t, false, false, notifier)
+		run(t, capOn, false, false, notifier)
+
+		notifier.AssertExpectations(t)
+	})
+
+	t.Run("with the cap off, a finished cause keeps the requested CRITICAL", func(t *testing.T) {
+		notifier := new(mockPotentialSLANotifier)
+		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
+			return alert.RootCauseJob == "job-C" && alert.Severity == "CRITICAL"
+		})).Once()
+
+		run(t, capOff, true, false, notifier)
+
+		notifier.AssertExpectations(t)
+	})
+
+	t.Run("with the cap off, a finished-late impacted job keeps the requested CRITICAL", func(t *testing.T) {
+		notifier := new(mockPotentialSLANotifier)
+		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
+			return alert.RootCauseJob == "job-C" && alert.Severity == "CRITICAL"
+		})).Once()
+
+		run(t, capOff, false, true, notifier)
 
 		notifier.AssertExpectations(t)
 	})

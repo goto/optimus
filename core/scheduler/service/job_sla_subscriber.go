@@ -111,12 +111,8 @@ func (s *JobSLAPredictorService) identifyFromIncidents(ctx context.Context, comb
 				}
 
 				impactedName := impacted.ProjectName.String() + "/" + impacted.JobName.String()
-				// the publisher stores the impacted run's finished state on the impact row
-				// (IsFinished) and the offending run's on the reason (IsJobFinished);
-				// FAILED_UPSTREAM never sets IsJobFinished although a failed run is
-				// terminal, so it is finished here like the compute mode sees it
 				causeFinished := reason.IsJobFinished || reason.Reason == scheduler.TierFailedUpstream
-				agg.AddWithFinished(team, impactedName, rootCause, impacted.ProjectName.String(), reqConfig.Severity,
+				s.addToAggregator(agg, team, impactedName, rootCause, impacted.ProjectName.String(), reqConfig.Severity,
 					causeFinished, impacted.IsFinished)
 
 				// the response carries the impacted run's own SLA deadline

@@ -114,7 +114,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 			assert.Equal(t, rootCauseScheduledAt, *alert.RootCauseScheduledAt)
 		})
 
-		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true}, config.RootCauseConfig{},
+		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
 			nil, lineageFetcher, NewDurationEstimator(t), detailsGetter, notifier, tenantGetter,
 			NewScheduledChangeGetter(t), nil, nil, nil, incidentRepo)
 
@@ -141,7 +141,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 	})
 
 	t.Run("subscriber mode without an incident repository errors", func(t *testing.T) {
-		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true}, config.RootCauseConfig{},
+		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
 			nil, NewJobLineageFetcher(t), NewDurationEstimator(t), NewJobDetailsGetter(t), &mockPotentialSLANotifier{},
 			new(TenantGetter), NewScheduledChangeGetter(t), nil, nil, nil, nil)
 
@@ -186,7 +186,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 			assert.Equal(t, "WARNING", alert.Severity)
 		})
 
-		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true}, config.RootCauseConfig{},
+		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
 			nil, NewJobLineageFetcher(t), NewDurationEstimator(t), detailsGetter, notifier, tenantGetter,
 			NewScheduledChangeGetter(t), nil, nil, nil, incidentRepo)
 
@@ -236,7 +236,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 			assert.Equal(t, "WARNING", alert.Severity)
 		})
 
-		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true}, config.RootCauseConfig{},
+		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
 			nil, NewJobLineageFetcher(t), NewDurationEstimator(t), detailsGetter, notifier, tenantGetter,
 			NewScheduledChangeGetter(t), nil, nil, nil, incidentRepo)
 
@@ -285,7 +285,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 			assert.Equal(t, "WARNING", alert.Severity)
 		})
 
-		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true}, config.RootCauseConfig{},
+		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
 			nil, NewJobLineageFetcher(t), NewDurationEstimator(t), detailsGetter, notifier, tenantGetter,
 			NewScheduledChangeGetter(t), nil, nil, nil, incidentRepo)
 
@@ -334,7 +334,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 			assert.Equal(t, "CRITICAL", alert.Severity)
 		})
 
-		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true}, config.RootCauseConfig{},
+		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
 			nil, NewJobLineageFetcher(t), NewDurationEstimator(t), detailsGetter, notifier, tenantGetter,
 			NewScheduledChangeGetter(t), nil, nil, nil, incidentRepo)
 
@@ -348,4 +348,114 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 		assert.NoError(t, err)
 		notifier.AssertExpectations(t)
 	})
+}
+
+// TestIdentifySLABreachesBatchSubscriberFinishedCapFlagOff verifies that turning
+// finished_alert_warning_only off keeps the requested severity in subscriber mode for
+// every finished scenario the cap would otherwise downgrade.
+func TestIdentifySLABreachesBatchSubscriberFinishedCapFlagOff(t *testing.T) {
+	ctx := context.Background()
+	l := log.NewNoop()
+
+	impactedProject := tenant.ProjectName("p_impacted")
+	offenderProject := tenant.ProjectName("p_offender")
+	impactedTnnt, _ := tenant.NewTenant("p_impacted", "team-impacted")
+	projectEntity, _ := tenant.NewProject("p_impacted", map[string]string{
+		"STORAGE_PATH":                 "file:///tmp/",
+		"SCHEDULER_HOST":               "http://localhost",
+		tenant.ProjectAlertManagerTeam: "impacted-team",
+	}, map[string]string{})
+	namespaceEntity, _ := tenant.NewNamespace("team-impacted", impactedProject, map[string]string{}, map[string]string{})
+	tenantWithDetails, _ := tenant.NewTenantDetails(projectEntity, namespaceEntity, tenant.PlainTextSecrets{})
+
+	rootCauseScheduledAt := time.Date(2026, 10, 28, 1, 0, 0, 0, time.UTC)
+	impactedScheduledAt := rootCauseScheduledAt.Add(time.Hour)
+
+	impactedJob := &scheduler.JobWithDetails{
+		Name: "job_impacted",
+		Job: &scheduler.Job{
+			Tenant: impactedTnnt,
+			Name:   "job_impacted",
+		},
+		Schedule: &scheduler.Schedule{
+			StartDate: rootCauseScheduledAt.Add(-48 * time.Hour),
+			Interval:  "0 * * * *",
+		},
+		Alerts: []scheduler.Alert{{On: scheduler.EventCategorySLAMiss, Config: map[string]string{"duration": "1h"}}},
+	}
+
+	scenarios := map[string]func() *scheduler.SLABreachIncidentWithImpacts{
+		"finished cause": func() *scheduler.SLABreachIncidentWithImpacts {
+			return &scheduler.SLABreachIncidentWithImpacts{
+				Incident: &scheduler.SLABreachIncident{
+					Key: scheduler.SLABreachIncidentKey{ProjectName: offenderProject, JobName: "job_offender", ScheduledAt: rootCauseScheduledAt},
+					Details: scheduler.RootCauseDetails{Reasons: []scheduler.RootCauseReasonDetail{
+						{Reason: scheduler.TierRuntimeDelay, Status: scheduler.ReasonStatusActive, InducedDelaySeconds: 3600, IsJobFinished: true},
+					}},
+				},
+				Impacts: []scheduler.ImpactedJob{
+					{ProjectName: impactedProject, JobName: "job_impacted", ScheduledAt: impactedScheduledAt},
+				},
+			}
+		},
+		"failed upstream": func() *scheduler.SLABreachIncidentWithImpacts {
+			return &scheduler.SLABreachIncidentWithImpacts{
+				Incident: &scheduler.SLABreachIncident{
+					Key: scheduler.SLABreachIncidentKey{ProjectName: offenderProject, JobName: "job_offender", ScheduledAt: rootCauseScheduledAt},
+					Details: scheduler.RootCauseDetails{Reasons: []scheduler.RootCauseReasonDetail{
+						{Reason: scheduler.TierFailedUpstream, Status: scheduler.ReasonStatusActive},
+					}},
+				},
+				Impacts: []scheduler.ImpactedJob{
+					{ProjectName: impactedProject, JobName: "job_impacted", ScheduledAt: impactedScheduledAt},
+				},
+			}
+		},
+		"finished impacted job": func() *scheduler.SLABreachIncidentWithImpacts {
+			return &scheduler.SLABreachIncidentWithImpacts{
+				Incident: &scheduler.SLABreachIncident{
+					Key: scheduler.SLABreachIncidentKey{ProjectName: offenderProject, JobName: "job_offender", ScheduledAt: rootCauseScheduledAt},
+					Details: scheduler.RootCauseDetails{Reasons: []scheduler.RootCauseReasonDetail{
+						{Reason: scheduler.TierRuntimeDelay, Status: scheduler.ReasonStatusActive, InducedDelaySeconds: 3600},
+					}},
+				},
+				Impacts: []scheduler.ImpactedJob{
+					{ProjectName: impactedProject, JobName: "job_impacted", ScheduledAt: impactedScheduledAt, IsFinished: true},
+				},
+			}
+		},
+	}
+
+	for name, newIncident := range scenarios {
+		t.Run("with the cap off, "+name+" keeps the requested CRITICAL", func(t *testing.T) {
+			incidentRepo := &mockSubscriberIncidentRepo{}
+			incidentRepo.On("GetActiveIncidents", ctx, mock.Anything).Return([]*scheduler.SLABreachIncidentWithImpacts{newIncident()}, nil).Once()
+
+			detailsGetter := NewJobDetailsGetter(t)
+			detailsGetter.On("GetJobs", ctx, impactedProject, []string{"job_impacted"}).Return([]*scheduler.JobWithDetails{impactedJob}, nil).Once()
+
+			tenantGetter := new(TenantGetter)
+			tenantGetter.On("GetDetails", ctx, impactedTnnt).Return(tenantWithDetails, nil).Once()
+
+			notifier := &mockPotentialSLANotifier{}
+			notifier.On("SendPotentialSLABreach", mock.Anything).Once().Run(func(args mock.Arguments) {
+				alert := args.Get(0).(*scheduler.PotentialSLABreachAlert)
+				assert.Equal(t, "CRITICAL", alert.Severity)
+			})
+
+			svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true}, config.RootCauseConfig{},
+				nil, NewJobLineageFetcher(t), NewDurationEstimator(t), detailsGetter, notifier, tenantGetter,
+				NewScheduledChangeGetter(t), nil, nil, nil, incidentRepo)
+
+			_, err := svc.IdentifySLABreachesBatch(ctx, []scheduler.SLABreachCombo{{ProjectName: impactedProject}},
+				service.JobSLAPredictorRequestConfig{
+					ReferenceTime: rootCauseScheduledAt.Add(2 * time.Hour),
+					EnableAlert:   true,
+					Severity:      "CRITICAL",
+				})
+
+			assert.NoError(t, err)
+			notifier.AssertExpectations(t)
+		})
+	}
 }

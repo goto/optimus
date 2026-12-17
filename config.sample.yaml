@@ -107,6 +107,12 @@ alerting:
     enable_persistent_logging: true
     # alert each impacted job run at most once; requires enable_persistent_logging
     dedup_impacted_jobs: true
+    # FinishedAlertWarningOnly caps potential-SLA breach alerts to WARNING when the root
+    # cause has finished or every impacted job in the alert has finished: the impact is
+    # already final and no longer needs to page. Covers both the lineage-computing mode
+    # and subscriber mode. Only downgrades CRITICAL; INFO and WARNING pass through.
+    # Independent of the same-named flag under root_cause_alert.
+    finished_alert_warning_only: true
     duration_estimator_config:
       last_n_runs: 7
       percentile: 95

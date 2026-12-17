@@ -321,11 +321,9 @@ func (a *BreachAlertAggregator) AddWithFinished(team, impactedJob string, rootCa
 	}
 }
 
-// alertFinishState tracks what Build needs to apply the finished-impact severity cap.
 type alertFinishState struct {
-	requestSeverity string
-	causeFinished   bool
-	// hasUnfinishedImpacted is false only when every impacted job seen so far has finished
+	requestSeverity       string
+	causeFinished         bool
 	hasUnfinishedImpacted bool
 }
 
@@ -342,8 +340,6 @@ func severityRank(severity string) int {
 	}
 }
 
-// capToWarning downgrades CRITICAL to WARNING and leaves everything else unchanged,
-// mirroring the adapter's fallback for unknown severities.
 func capToWarning(severity string) string {
 	if strings.EqualFold(severity, string(Critical)) {
 		return string(Warning)

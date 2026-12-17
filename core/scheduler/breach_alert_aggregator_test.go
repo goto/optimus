@@ -113,19 +113,21 @@ func TestBreachAlertAggregator(t *testing.T) {
 		assert.Equal(t, "CRITICAL", agg.Build()[0].Severity)
 	})
 
-	t.Run("a finished cause caps the alert to WARNING", func(t *testing.T) {
+	t.Run("a finished cause with a running impacted job keeps the requested severity", func(t *testing.T) {
+		// the cause being final does not make the impact final: downstream jobs may
+		// still be at risk, so the alert is not capped
 		agg := scheduler.NewBreachAlertAggregator()
 
-		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", true, false)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false)
 
-		assert.Equal(t, "WARNING", agg.Build()[0].Severity)
+		assert.Equal(t, "CRITICAL", agg.Build()[0].Severity)
 	})
 
 	t.Run("every impacted job finished caps the alert to WARNING", func(t *testing.T) {
 		agg := scheduler.NewBreachAlertAggregator()
 
-		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
-		agg.AddWithFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", true)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", true)
 
 		alerts := agg.Build()
 		assert.Len(t, alerts, 1)
@@ -136,8 +138,8 @@ func TestBreachAlertAggregator(t *testing.T) {
 	t.Run("one still-running impacted job keeps the requested severity", func(t *testing.T) {
 		agg := scheduler.NewBreachAlertAggregator()
 
-		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
-		agg.AddWithFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, false)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", true)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false)
 
 		alerts := agg.Build()
 		assert.Len(t, alerts, 1)
@@ -149,7 +151,7 @@ func TestBreachAlertAggregator(t *testing.T) {
 		for _, severity := range []string{"INFO", "WARNING"} {
 			agg := scheduler.NewBreachAlertAggregator()
 
-			agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", severity, true, true)
+			agg.AddWithImpactedFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", severity, true)
 
 			assert.Equal(t, severity, agg.Build()[0].Severity, severity)
 		}
@@ -158,7 +160,7 @@ func TestBreachAlertAggregator(t *testing.T) {
 	t.Run("the cap is case-insensitive on CRITICAL", func(t *testing.T) {
 		agg := scheduler.NewBreachAlertAggregator()
 
-		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "critical", true, false)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "critical", true)
 
 		assert.Equal(t, "WARNING", agg.Build()[0].Severity)
 	})
@@ -166,8 +168,8 @@ func TestBreachAlertAggregator(t *testing.T) {
 	t.Run("repeated calls keep the strongest requested severity before capping", func(t *testing.T) {
 		agg := scheduler.NewBreachAlertAggregator()
 
-		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "INFO", true, false)
-		agg.AddWithFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "INFO", true)
+		agg.AddWithImpactedFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", true)
 
 		assert.Equal(t, "WARNING", agg.Build()[0].Severity)
 	})

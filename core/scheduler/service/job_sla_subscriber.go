@@ -111,9 +111,7 @@ func (s *JobSLAPredictorService) identifyFromIncidents(ctx context.Context, comb
 				}
 
 				impactedName := impacted.ProjectName.String() + "/" + impacted.JobName.String()
-				causeFinished := reason.IsJobFinished || reason.Reason == scheduler.TierFailedUpstream
-				s.addToAggregator(agg, team, impactedName, rootCause, impacted.ProjectName.String(), reqConfig.Severity,
-					causeFinished, impacted.IsFinished)
+				s.addToAggregator(agg, team, impactedName, rootCause, impacted.ProjectName.String(), reqConfig.Severity, impacted.IsFinished)
 
 				// the response carries the impacted run's own SLA deadline
 				state := *rootCause

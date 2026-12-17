@@ -398,8 +398,7 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 			targetRun := target.TargetRun()
 			impactedFinished := targetRun != nil && targetRun.IsFinished()
 			for _, upstreamCause := range upstreamCauses {
-				s.addToAggregator(agg, team, targetName.String(), upstreamCause, r.combo.ProjectName.String(), reqConfig.Severity,
-					upstreamCause.JobRun.IsFinished(), impactedFinished)
+				s.addToAggregator(agg, team, targetName.String(), upstreamCause, r.combo.ProjectName.String(), reqConfig.Severity, impactedFinished)
 			}
 		}
 	}
@@ -410,22 +409,19 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 		// the aggregator caps finished causes/impacts to WARNING; surface it when the
 		// downgrade actually changed anything
 		if strings.EqualFold(reqConfig.Severity, string(scheduler.Critical)) && !strings.EqualFold(alert.Severity, string(scheduler.Critical)) {
-			s.l.Info("potential SLA breach alert capped to WARNING because the impact is final: project=%v root_cause=%v reason=%v",
+			s.l.Info("potential SLA breach alert capped to WARNING because every impacted job has finished: project=%v root_cause=%v reason=%v",
 				alert.Project, alert.RootCauseJob, alert.Reason)
 		}
 		s.potentialSLANotifier.SendPotentialSLABreach(alert)
 	}
 }
 
-// addToAggregator records one breach impact on the aggregator, applying the
-// finished-impact severity cap only when the config flag is on. With the flag off the
-// alert keeps the requested severity regardless of the finished states.
-func (s *JobSLAPredictorService) addToAggregator(agg *scheduler.BreachAlertAggregator, team, impactedJob string, rootCause *scheduler.JobState, project, severity string, causeFinished, impactedFinished bool) {
+func (s *JobSLAPredictorService) addToAggregator(agg *scheduler.BreachAlertAggregator, team, impactedJob string, rootCause *scheduler.JobState, project, severity string, impactedFinished bool) {
 	if !s.config.FinishedAlertWarningOnly {
 		agg.Add(team, impactedJob, rootCause, project, severity)
 		return
 	}
-	agg.AddWithFinished(team, impactedJob, rootCause, project, severity, causeFinished, impactedFinished)
+	agg.AddWithImpactedFinished(team, impactedJob, rootCause, project, severity, impactedFinished)
 }
 
 // enrichBreachAlerts mirrors each root cause's safe-start evidence onto the alert's display

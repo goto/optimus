@@ -152,7 +152,9 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 		assert.Error(t, err)
 	})
 
-	t.Run("a finished root cause caps the alert to WARNING", func(t *testing.T) {
+	t.Run("a finished root cause keeps the requested CRITICAL", func(t *testing.T) {
+		// a finished root cause alone does not cap the alert: the impacted jobs
+		// may still be running and at risk
 		finishedIncident := &scheduler.SLABreachIncidentWithImpacts{
 			Incident: &scheduler.SLABreachIncident{
 				Key: scheduler.SLABreachIncidentKey{
@@ -183,7 +185,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 		notifier := &mockPotentialSLANotifier{}
 		notifier.On("SendPotentialSLABreach", mock.Anything).Once().Run(func(args mock.Arguments) {
 			alert := args.Get(0).(*scheduler.PotentialSLABreachAlert)
-			assert.Equal(t, "WARNING", alert.Severity)
+			assert.Equal(t, "CRITICAL", alert.Severity)
 		})
 
 		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
@@ -201,7 +203,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 		notifier.AssertExpectations(t)
 	})
 
-	t.Run("a failed upstream counts as a finished cause", func(t *testing.T) {
+	t.Run("a failed upstream with a running impact keeps the requested CRITICAL", func(t *testing.T) {
 		failedIncident := &scheduler.SLABreachIncidentWithImpacts{
 			Incident: &scheduler.SLABreachIncident{
 				Key: scheduler.SLABreachIncidentKey{
@@ -211,7 +213,6 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 				},
 				Details: scheduler.RootCauseDetails{
 					Reasons: []scheduler.RootCauseReasonDetail{
-						// FAILED_UPSTREAM never sets IsJobFinished; the subscriber treats the tier as finished
 						{Reason: scheduler.TierFailedUpstream, Status: scheduler.ReasonStatusActive},
 					},
 				},
@@ -233,7 +234,7 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 		notifier := &mockPotentialSLANotifier{}
 		notifier.On("SendPotentialSLABreach", mock.Anything).Once().Run(func(args mock.Arguments) {
 			alert := args.Get(0).(*scheduler.PotentialSLABreachAlert)
-			assert.Equal(t, "WARNING", alert.Severity)
+			assert.Equal(t, "CRITICAL", alert.Severity)
 		})
 
 		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{SubscriberMode: true, FinishedAlertWarningOnly: true}, config.RootCauseConfig{},
@@ -352,7 +353,8 @@ func TestIdentifySLABreachesBatch_SubscriberMode(t *testing.T) {
 
 // TestIdentifySLABreachesBatchSubscriberFinishedCapFlagOff verifies that turning
 // finished_alert_warning_only off keeps the requested severity in subscriber mode for
-// every finished scenario the cap would otherwise downgrade.
+// the finished-impact scenario the cap would otherwise downgrade. A finished cause alone
+// never caps the alert, so it is not part of the flag matrix.
 func TestIdentifySLABreachesBatchSubscriberFinishedCapFlagOff(t *testing.T) {
 	ctx := context.Background()
 	l := log.NewNoop()
@@ -385,32 +387,6 @@ func TestIdentifySLABreachesBatchSubscriberFinishedCapFlagOff(t *testing.T) {
 	}
 
 	scenarios := map[string]func() *scheduler.SLABreachIncidentWithImpacts{
-		"finished cause": func() *scheduler.SLABreachIncidentWithImpacts {
-			return &scheduler.SLABreachIncidentWithImpacts{
-				Incident: &scheduler.SLABreachIncident{
-					Key: scheduler.SLABreachIncidentKey{ProjectName: offenderProject, JobName: "job_offender", ScheduledAt: rootCauseScheduledAt},
-					Details: scheduler.RootCauseDetails{Reasons: []scheduler.RootCauseReasonDetail{
-						{Reason: scheduler.TierRuntimeDelay, Status: scheduler.ReasonStatusActive, InducedDelaySeconds: 3600, IsJobFinished: true},
-					}},
-				},
-				Impacts: []scheduler.ImpactedJob{
-					{ProjectName: impactedProject, JobName: "job_impacted", ScheduledAt: impactedScheduledAt},
-				},
-			}
-		},
-		"failed upstream": func() *scheduler.SLABreachIncidentWithImpacts {
-			return &scheduler.SLABreachIncidentWithImpacts{
-				Incident: &scheduler.SLABreachIncident{
-					Key: scheduler.SLABreachIncidentKey{ProjectName: offenderProject, JobName: "job_offender", ScheduledAt: rootCauseScheduledAt},
-					Details: scheduler.RootCauseDetails{Reasons: []scheduler.RootCauseReasonDetail{
-						{Reason: scheduler.TierFailedUpstream, Status: scheduler.ReasonStatusActive},
-					}},
-				},
-				Impacts: []scheduler.ImpactedJob{
-					{ProjectName: impactedProject, JobName: "job_impacted", ScheduledAt: impactedScheduledAt},
-				},
-			}
-		},
 		"finished impacted job": func() *scheduler.SLABreachIncidentWithImpacts {
 			return &scheduler.SLABreachIncidentWithImpacts{
 				Incident: &scheduler.SLABreachIncident{

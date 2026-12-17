@@ -266,14 +266,14 @@ func NewBreachAlertAggregator() *BreachAlertAggregator {
 // THIRD_PARTY_DELAY drops scheduled_at from the key so every waiter on the same
 // sensor collapses to one incident.
 func (a *BreachAlertAggregator) Add(team, impactedJob string, rootCause *JobState, project, severity string) {
-	a.AddWithFinished(team, impactedJob, rootCause, project, severity, false, false)
+	a.AddWithImpactedFinished(team, impactedJob, rootCause, project, severity, false)
 }
 
-// AddWithFinished is Add with the finished states the severity cap needs: whether the
-// root cause run has finished and whether the impacted run has finished. An alert whose
-// cause is finished, or whose every impacted job is finished, is capped to WARNING —
-// the impact is already final and no longer needs to page.
-func (a *BreachAlertAggregator) AddWithFinished(team, impactedJob string, rootCause *JobState, project, severity string, causeFinished, impactedFinished bool) {
+// AddWithImpactedFinished is Add with the finished state the severity cap needs: whether
+// the impacted run has finished. An alert whose every impacted job has finished is capped
+// to WARNING — the impact is already final and no longer needs to page. A finished root
+// cause alone does not cap the alert, because the impacted jobs may still be at risk.
+func (a *BreachAlertAggregator) AddWithImpactedFinished(team, impactedJob string, rootCause *JobState, project, severity string, impactedFinished bool) {
 	scheduledKey := ""
 	if t := alertScheduledAt(rootCause); t != nil {
 		scheduledKey = t.UTC().Format(time.RFC3339)
@@ -296,7 +296,7 @@ func (a *BreachAlertAggregator) AddWithFinished(team, impactedJob string, rootCa
 		}
 		a.alerts[key] = alert
 		a.order = append(a.order, key)
-		a.finished[key] = alertFinishState{requestSeverity: severity, causeFinished: causeFinished, hasUnfinishedImpacted: !impactedFinished}
+		a.finished[key] = alertFinishState{requestSeverity: severity, hasUnfinishedImpacted: !impactedFinished}
 	} else {
 		finished := a.finished[key]
 		// the strongest requested severity wins, so one capped call cannot
@@ -305,7 +305,6 @@ func (a *BreachAlertAggregator) AddWithFinished(team, impactedJob string, rootCa
 			finished.requestSeverity = severity
 			alert.Severity = severity
 		}
-		finished.causeFinished = finished.causeFinished || causeFinished
 		if !impactedFinished {
 			finished.hasUnfinishedImpacted = true
 		}
@@ -323,7 +322,6 @@ func (a *BreachAlertAggregator) AddWithFinished(team, impactedJob string, rootCa
 
 type alertFinishState struct {
 	requestSeverity       string
-	causeFinished         bool
 	hasUnfinishedImpacted bool
 }
 
@@ -364,7 +362,7 @@ func (a *BreachAlertAggregator) Build() []*PotentialSLABreachAlert {
 	out := make([]*PotentialSLABreachAlert, 0, len(a.order))
 	for _, key := range a.order {
 		alert := a.alerts[key]
-		if finished := a.finished[key]; finished.causeFinished || !finished.hasUnfinishedImpacted {
+		if finished := a.finished[key]; !finished.hasUnfinishedImpacted {
 			alert.Severity = capToWarning(finished.requestSeverity)
 		}
 		out = append(out, alert)

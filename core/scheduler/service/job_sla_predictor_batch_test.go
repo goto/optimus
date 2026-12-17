@@ -415,10 +415,12 @@ func TestIdentifySLABreachesBatchFinishedSeverityCap(t *testing.T) {
 	capOn := config.PotentialSLABreachConfig{DamperCoeff: 1.0, FinishedAlertWarningOnly: true}
 	capOff := config.PotentialSLABreachConfig{DamperCoeff: 1.0}
 
-	t.Run("a finished cause caps the alert to WARNING", func(t *testing.T) {
+	t.Run("a finished cause keeps the requested CRITICAL", func(t *testing.T) {
+		// a finished root cause alone does not cap the alert: the impacted jobs
+		// may still be running and at risk
 		notifier := new(mockPotentialSLANotifier)
 		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
-			return alert.RootCauseJob == "job-C" && alert.Severity == "WARNING"
+			return alert.RootCauseJob == "job-C" && alert.Severity == "CRITICAL"
 		})).Once()
 
 		run(t, capOn, true, false, notifier)
@@ -444,17 +446,6 @@ func TestIdentifySLABreachesBatchFinishedSeverityCap(t *testing.T) {
 		})).Once()
 
 		run(t, capOn, false, false, notifier)
-
-		notifier.AssertExpectations(t)
-	})
-
-	t.Run("with the cap off, a finished cause keeps the requested CRITICAL", func(t *testing.T) {
-		notifier := new(mockPotentialSLANotifier)
-		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
-			return alert.RootCauseJob == "job-C" && alert.Severity == "CRITICAL"
-		})).Once()
-
-		run(t, capOff, true, false, notifier)
 
 		notifier.AssertExpectations(t)
 	})

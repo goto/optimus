@@ -288,6 +288,10 @@ func TestReplayWorker(t *testing.T) {
 			replayRepository.On("UpdateReplayStatus", mock.Anything, replayReq.Replay.ID(), scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
 			replayRepository.On("GetReplayByID", mock.Anything, replayReq.Replay.ID()).Return(replayReq, nil).Once()
 			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, ExecutionDate: scheduledTime1.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess, ExecutionDate: scheduledTime2.Add(-24 * time.Hour)},
+			}, nil).Once()
 			replayRepository.On("UpdateReplayRuns", mock.Anything, replayReq.Replay.ID(), mock.Anything).Return(nil).Once()
 			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
 
@@ -1027,6 +1031,11 @@ func TestReplayWorker(t *testing.T) {
 			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
 			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
 			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, ExecutionDate: scheduledTime1.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess, ExecutionDate: scheduledTime2.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime3, State: scheduler.StateSuccess, ExecutionDate: scheduledTime3.Add(-24 * time.Hour)},
+			}, nil).Once()
 			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
 			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
 
@@ -1192,6 +1201,10 @@ func TestReplayWorker(t *testing.T) {
 			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
 			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
 			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, ExecutionDate: scheduledTime1.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime3, State: scheduler.StateSuccess, ExecutionDate: scheduledTime3.Add(-24 * time.Hour)},
+			}, nil).Once()
 			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime1.Add(-24*time.Hour)).Return(nil).Once()
 			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime3.Add(-24*time.Hour), scheduledTime3.Add(-24*time.Hour)).Return(nil).Once()
 			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
@@ -1207,6 +1220,629 @@ func TestReplayWorker(t *testing.T) {
 			defer alertManager.AssertExpectations(t)
 
 			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, cappedConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+		})
+
+		t.Run("should split parallel clear batches around an off-schedule run between two pending runs", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			// a custom backfill dag run whose execution date sits between the logical
+			// times of the two pending runs (scheduledTime1-24h and scheduledTime2-24h);
+			// ClearBatch ranges must not cover it
+			offScheduleExecutionDate := scheduledTime1.Add(-12 * time.Hour)
+
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, ExecutionDate: scheduledTime1.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, DagRunID: "custom-backfill_test", ExecutionDate: offScheduleExecutionDate},
+			}, nil).Once()
+
+			// the off-schedule run forces one clear call per pending run
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime1.Add(-24*time.Hour)).Return(nil).Once()
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime2.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(2)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+		})
+
+		t.Run("should keep a single clear batch when the off-schedule run is outside the window", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			// off-schedule execution date after the clear window (last logical time is
+			// scheduledTime2-24h), so it must not split the batch
+			offScheduleExecutionDate := scheduledTime2.Add(-12 * time.Hour)
+
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, ExecutionDate: scheduledTime1.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess, DagRunID: "custom-backfill_test", ExecutionDate: offScheduleExecutionDate},
+			}, nil).Once()
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(2)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+		})
+
+		t.Run("should split parallel clear batches only after the off-schedule run among three pending runs", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			scheduledTime3 := scheduledTime2.Add(24 * time.Hour)
+			offScheduleExecutionDate := scheduledTime2.Add(-12 * time.Hour)
+
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime3, State: scheduler.StatePending},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime3, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime3, State: scheduler.StateFailed},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime3, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, ExecutionDate: scheduledTime1.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess, ExecutionDate: scheduledTime2.Add(-24 * time.Hour)},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess, DagRunID: "custom-backfill_test", ExecutionDate: offScheduleExecutionDate},
+				{ScheduledAt: scheduledTime3, State: scheduler.StateSuccess, ExecutionDate: scheduledTime3.Add(-24 * time.Hour)},
+			}, nil).Once()
+
+			// the first two runs stay batched, the third is cleared separately
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime3.Add(-24*time.Hour), scheduledTime3.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(3)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+		})
+
+		t.Run("should not fetch run details when a single pending run is cleared", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateInProgress},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime1.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(2)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+
+			sch.AssertNotCalled(t, "GetJobRunsWithDetails", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+
+		t.Run("should fail the replay when fetching runs to split clear batches fails", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{}, errors.New("scheduler unavailable")).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateFailed, mock.Anything).Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+
+			// the clear must not run with an unverified range
+			sch.AssertNotCalled(t, "ClearBatch", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+
+		t.Run("should not split clear batches around an off-grid manual trigger run", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			// a manual trigger created at an arbitrary time inside the clear window;
+			// only custom-backfill runs are preserved, so this must not split
+			offGridExecutionDate := scheduledTime1.Add(-12 * time.Hour)
+
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, DagRunID: "manual__2023-01-02T00:00:00+00:00", ExecutionDate: offGridExecutionDate},
+			}, nil).Once()
+
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(2)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+		})
+
+		t.Run("should not split clear batches around a look-alike dag run ID", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			// custom-backfill-something is not a custom backfill run id
+			// (IsCustomBackfillRunID requires the custom-backfill_ prefix)
+			offGridExecutionDate := scheduledTime1.Add(-12 * time.Hour)
+
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, DagRunID: "custom-backfill-something__2023-01-02T00:00:00+00:00", ExecutionDate: offGridExecutionDate},
+			}, nil).Once()
+
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(2)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+		})
+
+		t.Run("should not split clear batches for the replay's own runs", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			// a run created by a previous replay sits inside the window but must be
+			// cleared like any other replay target
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, DagRunID: "replayed__2023-01-02T00:00:00+00:00", ExecutionDate: scheduledTime1.Add(-12 * time.Hour)},
+			}, nil).Once()
+
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(2)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
+			worker.Execute(replayID, tnnt, jobAName)
+		})
+
+		t.Run("should split clear batches only for the custom backfill among manual runs", func(t *testing.T) {
+			t.Parallel()
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			sch := new(mockReplayScheduler)
+			defer sch.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			// both runs sit inside the clear window; only the custom backfill forces
+			// the split
+			runsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StatePending},
+				{ScheduledAt: scheduledTime2, State: scheduler.StatePending},
+			}
+			runsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			replayID := uuid.New()
+			replay := scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateCreated, time.Now(), now, message)
+			replayReq := &scheduler.ReplayWithRun{Replay: replay, Runs: runsPhase1}
+			replayPhase2 := &scheduler.ReplayWithRun{
+				Replay: scheduler.NewReplay(replayID, jobAName, tnnt, replayConfigParallel, scheduler.ReplayStateInProgress, time.Now(), now, message),
+				Runs:   runsPhase2,
+			}
+
+			schedulerRunsPhase1 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateFailed},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateFailed},
+			}
+			schedulerRunsPhase2 := []*scheduler.JobRunStatus{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess},
+				{ScheduledAt: scheduledTime2, State: scheduler.StateSuccess},
+			}
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobAName).Return(jobAWithDetails, nil).Twice()
+			tenantGetter.On("GetDetails", mock.Anything, tnnt).Return(tnntDetails, nil).Once()
+			replayRepository.On("GetReplayRequestByID", mock.Anything, replayID).Return(replay, nil)
+
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateInProgress, "started handling replay request").Return(nil).Once()
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayReq, nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase1, nil).Once()
+			sch.On("GetJobRunsWithDetails", mock.Anything, tnnt, mock.Anything, jobCron).Return([]*scheduler.JobRunWithDetails{
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, DagRunID: "manual__2023-01-02T00:00:00+00:00", ExecutionDate: scheduledTime1.Add(-12 * time.Hour)},
+				{ScheduledAt: scheduledTime1, State: scheduler.StateSuccess, DagRunID: "custom-backfill_test", ExecutionDate: scheduledTime1.Add(-6 * time.Hour)},
+			}, nil).Once()
+
+			// the custom backfill run forces one clear call per pending run
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime1.Add(-24*time.Hour), scheduledTime1.Add(-24*time.Hour)).Return(nil).Once()
+			sch.On("ClearBatch", mock.Anything, tnnt, jobAName, scheduledTime2.Add(-24*time.Hour), scheduledTime2.Add(-24*time.Hour)).Return(nil).Once()
+			replayRepository.On("UpdateReplayRuns", mock.Anything, replayID, mock.Anything).Return(nil).Once()
+
+			replayRepository.On("GetReplayByID", mock.Anything, replayID).Return(replayPhase2, nil).Once()
+			replayRepository.On("UpdateReplayHeartbeat", mock.Anything, replayID).Return(nil).Once()
+			sch.On("GetJobRunsForReplay", mock.Anything, tnnt, mock.Anything, jobCron).Return(schedulerRunsPhase2, nil).Once()
+			replayRepository.On("UpdateReplayStatus", mock.Anything, replayID, scheduler.ReplayStateSuccess, "replay is finished with run status: success(2)").Return(nil).Once()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			worker := service.NewReplayWorker(logger, replayRepository, jobRepository, sch, replayServerConfig, alertManager, tenantGetter)
 			worker.Execute(replayID, tnnt, jobAName)
 		})
 

@@ -117,6 +117,7 @@ type JobRunWithDetails struct {
 	ExternalTrigger bool
 	DagRunID        string
 	DagID           string
+	ExecutionDate   time.Time
 }
 
 func (j JobRunWithDetails) GetState() State {

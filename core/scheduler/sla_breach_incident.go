@@ -354,6 +354,10 @@ type ImpactedJob struct {
 	ProjectName tenant.ProjectName
 	JobName     JobName
 	ScheduledAt time.Time
+	// IsFinished records whether the impacted job's run had already finished when the
+	// detection was made. The potential-SLA breach subscriber uses it to cap finished
+	// impacts to WARNING; rows written before the flag existed read as unfinished.
+	IsFinished bool
 }
 
 type RootCauseDetection struct {

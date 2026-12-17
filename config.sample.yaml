@@ -177,6 +177,10 @@ alerting:
     # Invalid or empty values fall back to WARNING. CRITICAL also marks the alert
     # environment as production.
     alert_severity: WARNING
+    # FinishedAlertWarningOnly caps alerts for a finished root cause to WARNING: the
+    # impact is already final and no longer needs to page. Set false to let finished
+    # causes alert at alert_severity (e.g. CRITICAL).
+    finished_alert_warning_only: true
     # AlertSuppression mutes ALERTS without affecting detection or persistence: the
     # incidents are still recorded and visible in the API and dashboards.
     alert_suppression:

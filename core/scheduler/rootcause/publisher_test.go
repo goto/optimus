@@ -212,6 +212,32 @@ func TestPublisher_Evaluate(t *testing.T) {
 		assert.Empty(t, eval(target, nil, testBaseTime.Add(2*time.Hour)))
 	})
 
+	t.Run("the impacted job carries the target's finished state", func(t *testing.T) {
+		// the blast radius records whether the target run had finished, so the
+		// subscriber can cap finished impacts to WARNING without rebuilding lineage
+		historical := map[scheduler.JobName]time.Duration{"job_target": targetBaseline}
+
+		// finished target: ended 12:30, past its 12:00 deadline
+		finishedRun := makeRun("job_target", testBaseTime,
+			ptr(testBaseTime.Add(time.Hour)), ptr(testBaseTime.Add(2*time.Hour+30*time.Minute)), "success")
+		finishedDetections := eval(makeLineage("job_target", testTenant, finishedRun), historical, referenceTime)
+		assert.NotEmpty(t, finishedDetections)
+		for _, detection := range finishedDetections {
+			require.Len(t, detection.ImpactedJobs, 1)
+			assert.True(t, detection.ImpactedJobs[0].IsFinished, "the target run has finished")
+		}
+
+		// still-running target past its deadline
+		runningRun := makeRun("job_target", testBaseTime,
+			ptr(testBaseTime.Add(time.Hour)), nil, "running")
+		runningDetections := eval(makeLineage("job_target", testTenant, runningRun), historical, referenceTime)
+		assert.NotEmpty(t, runningDetections)
+		for _, detection := range runningDetections {
+			require.Len(t, detection.ImpactedJobs, 1)
+			assert.False(t, detection.ImpactedJobs[0].IsFinished, "the target run is still going")
+		}
+	})
+
 	t.Run("tier 1 condition A: individually delayed job becomes its own incident", func(t *testing.T) {
 		// upstream ran 45m against a 10m baseline: 35m induced, over the 30m threshold
 		upstreamRun := makeRun("job_upstream", testBaseTime.Add(-time.Hour),

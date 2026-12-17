@@ -158,6 +158,24 @@ func TestGroupDetections(t *testing.T) {
 
 		assert.Len(t, incidents, 1)
 		assert.Len(t, incidents[0].Impacts, 1)
+		assert.False(t, incidents[0].Impacts[0].IsFinished, "the flag survives grouping")
+	})
+
+	t.Run("an impacted job with a different finished state is not deduplicated away", func(t *testing.T) {
+		// in practice the flag comes from one target run, so both detections agree;
+		// the struct comparison must not silently merge a finished and a running row
+		key := incidentKey("p_proj", "job_root", baseTime)
+		running := scheduler.ImpactedJob{ProjectName: "p_down", JobName: "job_a", ScheduledAt: baseTime}
+		finished := scheduler.ImpactedJob{ProjectName: "p_down", JobName: "job_a", ScheduledAt: baseTime, IsFinished: true}
+		detections := []scheduler.RootCauseDetection{
+			{IncidentKey: key, Reason: scheduler.RootCauseReasonDetail{Reason: scheduler.TierRuntimeDelay, Status: scheduler.ReasonStatusActive}, ImpactedJobs: []scheduler.ImpactedJob{running}},
+			{IncidentKey: key, Reason: scheduler.RootCauseReasonDetail{Reason: scheduler.TierSchedulerDelay, Status: scheduler.ReasonStatusActive}, ImpactedJobs: []scheduler.ImpactedJob{finished}},
+		}
+
+		incidents := scheduler.GroupDetections(detections)
+
+		assert.Len(t, incidents, 1)
+		assert.Len(t, incidents[0].Impacts, 2)
 	})
 
 	t.Run("max induced delay is a high-water mark including resolved reasons", func(t *testing.T) {

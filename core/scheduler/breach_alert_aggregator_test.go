@@ -104,4 +104,71 @@ func TestBreachAlertAggregator(t *testing.T) {
 		assert.Equal(t, "wait_dex_orders", alerts[0].RootCauseJob)
 		assert.Nil(t, alerts[0].RootCauseScheduledAt)
 	})
+
+	t.Run("plain Add never applies the finished cap", func(t *testing.T) {
+		agg := scheduler.NewBreachAlertAggregator()
+
+		agg.Add("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL")
+
+		assert.Equal(t, "CRITICAL", agg.Build()[0].Severity)
+	})
+
+	t.Run("a finished cause caps the alert to WARNING", func(t *testing.T) {
+		agg := scheduler.NewBreachAlertAggregator()
+
+		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", true, false)
+
+		assert.Equal(t, "WARNING", agg.Build()[0].Severity)
+	})
+
+	t.Run("every impacted job finished caps the alert to WARNING", func(t *testing.T) {
+		agg := scheduler.NewBreachAlertAggregator()
+
+		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
+		agg.AddWithFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
+
+		alerts := agg.Build()
+		assert.Len(t, alerts, 1)
+		assert.Equal(t, []string{"dwh_orders", "dwh_refunds"}, alerts[0].ImpactedJobs)
+		assert.Equal(t, "WARNING", alerts[0].Severity)
+	})
+
+	t.Run("one still-running impacted job keeps the requested severity", func(t *testing.T) {
+		agg := scheduler.NewBreachAlertAggregator()
+
+		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
+		agg.AddWithFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, false)
+
+		alerts := agg.Build()
+		assert.Len(t, alerts, 1)
+		assert.Equal(t, []string{"dwh_orders", "dwh_refunds"}, alerts[0].ImpactedJobs)
+		assert.Equal(t, "CRITICAL", alerts[0].Severity)
+	})
+
+	t.Run("the cap only downgrades CRITICAL", func(t *testing.T) {
+		for _, severity := range []string{"INFO", "WARNING"} {
+			agg := scheduler.NewBreachAlertAggregator()
+
+			agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", severity, true, true)
+
+			assert.Equal(t, severity, agg.Build()[0].Severity, severity)
+		}
+	})
+
+	t.Run("the cap is case-insensitive on CRITICAL", func(t *testing.T) {
+		agg := scheduler.NewBreachAlertAggregator()
+
+		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "critical", true, false)
+
+		assert.Equal(t, "WARNING", agg.Build()[0].Severity)
+	})
+
+	t.Run("repeated calls keep the strongest requested severity before capping", func(t *testing.T) {
+		agg := scheduler.NewBreachAlertAggregator()
+
+		agg.AddWithFinished("dwh-team", "dwh_orders", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "INFO", true, false)
+		agg.AddWithFinished("dwh-team", "dwh_refunds", cause("stg_payments", scheduler.ReasonRunningLong, scheduledAt), "proj", "CRITICAL", false, true)
+
+		assert.Equal(t, "WARNING", agg.Build()[0].Severity)
+	})
 }

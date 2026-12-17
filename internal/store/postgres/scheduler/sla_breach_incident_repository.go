@@ -61,11 +61,11 @@ func (r *SLABreachIncidentRepository) UpsertIncident(ctx context.Context, incide
 	}
 	for _, impacted := range impactedJobs {
 		insertImpactQuery := `
-			INSERT INTO sla_breach_impact (root_cause_id, impacted_project, impacted_job, scheduled_at)
-			VALUES ($1, $2, $3, $4)
+			INSERT INTO sla_breach_impact (root_cause_id, impacted_project, impacted_job, scheduled_at, impacted_finished)
+			VALUES ($1, $2, $3, $4, $5)
 			ON CONFLICT DO NOTHING`
 		if _, err := tx.Exec(ctx, insertImpactQuery,
-			id, impacted.ProjectName.String(), impacted.JobName.String(), impacted.ScheduledAt,
+			id, impacted.ProjectName.String(), impacted.JobName.String(), impacted.ScheduledAt, impacted.IsFinished,
 		); err != nil {
 			return errors.Wrap(scheduler.EntitySLABreachIncident, "error inserting SLA breach impact row", err)
 		}
@@ -88,7 +88,7 @@ func (r *SLABreachIncidentRepository) GetActiveIncidents(ctx context.Context, si
 	query := `
 		SELECT rc.id, rc.project_name, rc.job_name, rc.scheduled_at, rc.details,
 			rc.max_induced_delay_seconds, rc.created_at, rc.updated_at,
-			i.impacted_project, i.impacted_job, i.scheduled_at
+			i.impacted_project, i.impacted_job, i.scheduled_at, i.impacted_finished
 		FROM sla_breach_root_cause rc
 		LEFT JOIN sla_breach_impact i ON i.root_cause_id = rc.id
 		WHERE rc.updated_at >= $1
@@ -111,10 +111,11 @@ func (r *SLABreachIncidentRepository) GetActiveIncidents(ctx context.Context, si
 		var maxInducedDelaySeconds int
 		var impactedProject, impactedJob *string
 		var impactedScheduledAt *time.Time
+		var impactedFinished *bool
 
 		if err := rows.Scan(&id, &projectName, &jobName, &scheduledAt, &rawDetails,
 			&maxInducedDelaySeconds, &createdAt, &updatedAt,
-			&impactedProject, &impactedJob, &impactedScheduledAt); err != nil {
+			&impactedProject, &impactedJob, &impactedScheduledAt, &impactedFinished); err != nil {
 			return nil, errors.Wrap(scheduler.EntitySLABreachIncident, "error scanning SLA breach incident row", err)
 		}
 
@@ -148,7 +149,15 @@ func (r *SLABreachIncidentRepository) GetActiveIncidents(ctx context.Context, si
 				return nil, err
 			}
 
-			result.Impacts = append(result.Impacts, scheduler.ImpactedJob(impactedKey))
+			impacted := scheduler.ImpactedJob{
+				ProjectName: impactedKey.ProjectName,
+				JobName:     impactedKey.JobName,
+				ScheduledAt: impactedKey.ScheduledAt,
+			}
+			if impactedFinished != nil {
+				impacted.IsFinished = *impactedFinished
+			}
+			result.Impacts = append(result.Impacts, impacted)
 		}
 	}
 	if err := rows.Err(); err != nil {

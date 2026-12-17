@@ -24,6 +24,7 @@ func TestPostgresSLABreachIncidentRepository(t *testing.T) {
 
 	impactedA := scheduler.ImpactedJob{ProjectName: "p_down", JobName: "job_a", ScheduledAt: scheduledAt.Add(time.Hour)}
 	impactedB := scheduler.ImpactedJob{ProjectName: "p_down", JobName: "job_b", ScheduledAt: scheduledAt.Add(2 * time.Hour)}
+	impactedFinished := scheduler.ImpactedJob{ProjectName: "p_down", JobName: "job_c", ScheduledAt: scheduledAt.Add(3 * time.Hour), IsFinished: true}
 
 	newIncident := func() *scheduler.SLABreachIncident {
 		return &scheduler.SLABreachIncident{
@@ -89,7 +90,7 @@ func TestPostgresSLABreachIncidentRepository(t *testing.T) {
 			repo := postgres.NewSLABreachIncidentRepository(db)
 
 			active := newIncident()
-			assert.NoError(t, repo.UpsertIncident(ctx, active, []scheduler.ImpactedJob{impactedA}))
+			assert.NoError(t, repo.UpsertIncident(ctx, active, []scheduler.ImpactedJob{impactedA, impactedFinished}))
 
 			// an incident with only resolved reasons must not come back
 			resolved := newIncident()
@@ -101,7 +102,14 @@ func TestPostgresSLABreachIncidentRepository(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Len(t, activeIncidents, 1)
 			assert.Equal(t, jobName, activeIncidents[0].Incident.Key.JobName)
-			assert.Len(t, activeIncidents[0].Impacts, 1)
+			assert.Len(t, activeIncidents[0].Impacts, 2)
+
+			impactsByJob := map[string]scheduler.ImpactedJob{}
+			for _, impacted := range activeIncidents[0].Impacts {
+				impactsByJob[impacted.JobName.String()] = impacted
+			}
+			assert.False(t, impactsByJob["job_a"].IsFinished, "an unfinished impact round-trips as unfinished")
+			assert.True(t, impactsByJob["job_c"].IsFinished, "a finished impact round-trips as finished")
 
 			// pushed outside the freshness window, the incident is treated as stale
 			stale, err := repo.GetActiveIncidents(ctx, time.Now().UTC().Add(time.Minute))

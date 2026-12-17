@@ -392,8 +392,14 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 			if team == "" {
 				continue
 			}
+			// the target's run state carries the impacted-finished flag; a target that
+			// finished before its SLA never reaches this code, so a finished target
+			// here is one that finished late
+			targetRun := target.TargetRun()
+			impactedFinished := targetRun != nil && targetRun.IsFinished()
 			for _, upstreamCause := range upstreamCauses {
-				agg.Add(team, targetName.String(), upstreamCause, r.combo.ProjectName.String(), reqConfig.Severity)
+				agg.AddWithFinished(team, targetName.String(), upstreamCause, r.combo.ProjectName.String(), reqConfig.Severity,
+					upstreamCause.JobRun.IsFinished(), impactedFinished)
 			}
 		}
 	}
@@ -401,6 +407,12 @@ func (s *JobSLAPredictorService) sendBreachAlerts(ctx context.Context, results [
 	alerts := agg.Build()
 	s.enrichBreachAlerts(alerts, reqConfig)
 	for _, alert := range alerts {
+		// the aggregator caps finished causes/impacts to WARNING; surface it when the
+		// downgrade actually changed anything
+		if strings.EqualFold(reqConfig.Severity, string(scheduler.Critical)) && !strings.EqualFold(alert.Severity, string(scheduler.Critical)) {
+			s.l.Info("potential SLA breach alert capped to WARNING because the impact is final: project=%v root_cause=%v reason=%v",
+				alert.Project, alert.RootCauseJob, alert.Reason)
+		}
 		s.potentialSLANotifier.SendPotentialSLABreach(alert)
 	}
 }

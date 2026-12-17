@@ -308,3 +308,140 @@ func (m *mockPotentialSLANotifier) SendPotentialSLABreach(alert *scheduler.Poten
 }
 
 func durationPtr(d time.Duration) *time.Duration { return &d }
+
+// TestIdentifySLABreachesBatchFinishedSeverityCap covers the compute-mode severity cap:
+// a potential-SLA breach alert whose root cause has finished, or whose every impacted job
+// has finished, goes out at WARNING instead of the requested CRITICAL.
+func TestIdentifySLABreachesBatchFinishedSeverityCap(t *testing.T) {
+	ctx := context.Background()
+	l := log.NewNoop()
+	projectName := tenant.ProjectName("project-a")
+	tnnt, _ := tenant.NewTenant("project-a", "team-a")
+	projectEntity, _ := tenant.NewProject("project-a", map[string]string{
+		"STORAGE_PATH":                 "file:///tmp/",
+		"SCHEDULER_HOST":               "http://localhost",
+		tenant.ProjectAlertManagerTeam: "dwh-team",
+	}, map[string]string{})
+	namespaceEntity, _ := tenant.NewNamespace("team-a", projectName, map[string]string{}, map[string]string{})
+	tenantWithDetails, _ := tenant.NewTenantDetails(projectEntity, namespaceEntity, tenant.PlainTextSecrets{})
+
+	scheduledChangeGetter := NewScheduledChangeGetter(t)
+	scheduledChangeGetter.On("GetRecentScheduleChange", ctx, mock.Anything, mock.Anything, mock.Anything).Return("", nil).Maybe()
+
+	// job-C -> job-B -> job-A (target). job-C is the running-late cause;
+	// causeFinished gives job-C's run an end time, impactedFinished lets job-A's
+	// run finish past its SLA.
+	run := func(t *testing.T, causeFinished, impactedFinished bool, notifier *mockPotentialSLANotifier) {
+		t.Helper()
+		jobLineageFetcher := NewJobLineageFetcher(t)
+		durationEstimator := NewDurationEstimator(t)
+		jobDetailsGetter := NewJobDetailsGetter(t)
+		tenantGetter := new(TenantGetter)
+		tenantGetter.On("GetDetails", ctx, mock.Anything).Return(tenantWithDetails, nil).Maybe()
+		svc := service.NewJobSLAPredictorService(l, config.PotentialSLABreachConfig{DamperCoeff: 1.0}, config.RootCauseConfig{},
+			nil, jobLineageFetcher, durationEstimator, jobDetailsGetter, notifier, tenantGetter, scheduledChangeGetter, nil, nil, nil, nil)
+
+		referenceTime := time.Now().UTC()
+		reqConfig := service.JobSLAPredictorRequestConfig{
+			ReferenceTime:        referenceTime,
+			ScheduleRangeInHours: 10 * time.Hour,
+			EnableAlert:          true,
+			Severity:             "CRITICAL",
+			DamperFactor:         scheduler.DamperFactor{Alpha: 1.0},
+		}
+		startDate := referenceTime.Add(-24 * time.Hour).Truncate(time.Hour)
+		scheduledAt := referenceTime.Add(1 * time.Minute).Truncate(time.Minute)
+		interval := fmt.Sprintf("%d %d * * *", scheduledAt.Minute(), scheduledAt.Hour())
+		jobA := &scheduler.JobWithDetails{
+			Name:     "job-A",
+			Job:      &scheduler.Job{Tenant: tnnt, Name: "job-A"},
+			Schedule: &scheduler.Schedule{StartDate: startDate, Interval: interval},
+			Alerts: []scheduler.Alert{
+				{On: scheduler.EventCategorySLAMiss, Config: map[string]string{"duration": "30m"}},
+			},
+		}
+		jobASchedule := &scheduler.JobSchedule{JobName: "job-A", ScheduledAt: scheduledAt}
+
+		jobARun := scheduler.JobRunSummary{ScheduledAt: scheduledAt}
+		if impactedFinished {
+			// finishes past job-A's targeted SLA (scheduled_at + 30m)
+			end := scheduledAt.Add(35 * time.Minute)
+			jobARun.JobEndTime = &end
+			jobARun.JobStatus = "success"
+		}
+		jobALineage := &scheduler.JobLineageSummary{
+			JobName: "job-A", Tenant: tnnt, ScheduleInterval: interval, IsEnabled: true,
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-A", scheduledAt): &jobARun,
+			},
+		}
+		jobBLineage := &scheduler.JobLineageSummary{
+			JobName: "job-B", Tenant: tnnt, ScheduleInterval: interval, IsEnabled: true,
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-A", scheduledAt.Add(-15*time.Minute)): {ScheduledAt: scheduledAt.Add(-15 * time.Minute)},
+			},
+		}
+		jobCTaskStartTime := scheduledAt.Add(-20 * time.Minute)
+		jobCRun := scheduler.JobRunSummary{ScheduledAt: scheduledAt.Add(-25 * time.Minute), TaskStartTime: &jobCTaskStartTime}
+		if causeFinished {
+			end := scheduledAt // after job-C's inferred SLA (about now-5m), still a breach
+			jobCRun.JobEndTime = &end
+			jobCRun.JobStatus = "success"
+		}
+		jobCLineage := &scheduler.JobLineageSummary{
+			JobName: "job-C", Tenant: tnnt, ScheduleInterval: interval, IsEnabled: true,
+			RunsByDownstream: map[scheduler.JobRunKey]*scheduler.JobRunSummary{
+				scheduler.NewJobRunKey("job-B", scheduledAt.Add(-15*time.Minute)): &jobCRun,
+			},
+		}
+		jobALineage.Upstreams = []*scheduler.JobLineageSummary{jobBLineage}
+		jobBLineage.Upstreams = []*scheduler.JobLineageSummary{jobCLineage}
+
+		jobDetailsGetter.On("GetJobs", ctx, projectName, []string{"job-A"}).Return([]*scheduler.JobWithDetails{jobA}, nil).Once()
+		jobLineageFetcher.On("GetJobLineage", ctx, map[scheduler.JobName]*scheduler.JobSchedule{"job-A": jobASchedule}, int(reqConfig.ScheduleRangeInHours.Hours())).
+			Return(map[scheduler.JobName]*scheduler.JobLineageSummary{"job-A": jobALineage}, nil).Once()
+		durationEstimator.On("GetPercentileDurationByJobNames", ctx, referenceTime, mock.Anything).Return(map[scheduler.JobName]*time.Duration{
+			"job-A": durationPtr(20 * time.Minute),
+			"job-B": durationPtr(15 * time.Minute),
+			"job-C": durationPtr(10 * time.Minute),
+		}, nil).Once()
+
+		combos := []scheduler.SLABreachCombo{{ProjectName: projectName, JobNames: []scheduler.JobName{"job-A"}}}
+		res, err := svc.IdentifySLABreachesBatch(ctx, combos, reqConfig)
+		assert.NoError(t, err)
+		assert.Contains(t, res, "project-a/job-A")
+	}
+
+	t.Run("a finished cause caps the alert to WARNING", func(t *testing.T) {
+		notifier := new(mockPotentialSLANotifier)
+		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
+			return alert.RootCauseJob == "job-C" && alert.Severity == "WARNING"
+		})).Once()
+
+		run(t, true, false, notifier)
+
+		notifier.AssertExpectations(t)
+	})
+
+	t.Run("a finished-late impacted job caps the alert to WARNING", func(t *testing.T) {
+		notifier := new(mockPotentialSLANotifier)
+		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
+			return alert.RootCauseJob == "job-C" && alert.Severity == "WARNING"
+		})).Once()
+
+		run(t, false, true, notifier)
+
+		notifier.AssertExpectations(t)
+	})
+
+	t.Run("a running cause and running impact keep the requested CRITICAL", func(t *testing.T) {
+		notifier := new(mockPotentialSLANotifier)
+		notifier.On("SendPotentialSLABreach", mock.MatchedBy(func(alert *scheduler.PotentialSLABreachAlert) bool {
+			return alert.RootCauseJob == "job-C" && alert.Severity == "CRITICAL"
+		})).Once()
+
+		run(t, false, false, notifier)
+
+		notifier.AssertExpectations(t)
+	})
+}

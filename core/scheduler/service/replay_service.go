@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +15,8 @@ import (
 	"github.com/goto/optimus/core/tenant"
 	"github.com/goto/optimus/internal/errors"
 	"github.com/goto/optimus/internal/lib/cron"
+	"github.com/goto/optimus/internal/lib/window"
+	"github.com/goto/optimus/internal/models"
 	"github.com/goto/optimus/internal/utils/filter"
 )
 
@@ -110,6 +113,10 @@ func (r *ReplayService) CreateReplay(ctx context.Context, t tenant.Tenant, jobNa
 	}
 
 	config.JobConfig = injectJobConfigWithTenantConfigs(config.JobConfig, tenantWithDetails.GetConfigs(), job.Task.Name, r.pluginToExecutionProjectKeyMap)
+	if err := validateReplayWindowPreset(tenantWithDetails.Project(), config.JobConfig); err != nil {
+		r.logger.Error("error validating replay window preset: %s", err)
+		return uuid.Nil, err
+	}
 	replayReq := scheduler.NewReplayRequest(jobName, t, config, scheduler.ReplayStateCreated)
 	if err := r.validator.Validate(ctx, replayReq, jobCron); err != nil {
 		r.logger.Error("error validating replay request: %s", err)
@@ -216,6 +223,19 @@ func (r *ReplayService) GetRunsStatus(ctx context.Context, tenant tenant.Tenant,
 		r.logger.Error("unable to get cron value for job [%s]: %s", jobName.String(), err.Error())
 		return nil, err
 	}
+	if _, hasPreset := config.JobConfig[models.ReplayWindowPresetConfigKey]; hasPreset {
+		tenantWithDetails, err := r.tenantGetter.GetDetails(ctx, tenant)
+		if err != nil {
+			return nil, errors.AddErrContext(err, scheduler.EntityReplay,
+				fmt.Sprintf("failed to get tenant details for project [%s], namespace [%s]",
+					tenant.ProjectName(), tenant.NamespaceName()))
+		}
+		if err := validateReplayWindowPreset(tenantWithDetails.Project(), config.JobConfig); err != nil {
+			r.logger.Error("error validating replay window preset: %s", err)
+			return nil, err
+		}
+	}
+
 	replayReq := scheduler.NewReplayRequest(jobName, tenant, config, scheduler.ReplayStateCreated)
 	if err := r.validator.Validate(ctx, replayReq, jobCron); err != nil {
 		r.logger.Error("error validating replay request: %s", err)
@@ -326,6 +346,24 @@ func getJobCron(ctx context.Context, l log.Logger, jobRepo JobRepository, tnnt t
 		return nil, errors.InternalError(scheduler.EntityReplay, "unable to parse job cron interval", err)
 	}
 	return jobCron, nil
+}
+
+func validateReplayWindowPreset(project *tenant.Project, jobConfig map[string]string) error {
+	preset, ok := jobConfig[models.ReplayWindowPresetConfigKey]
+	if !ok {
+		return nil
+	}
+
+	windowCfg, err := window.NewPresetConfig(strings.TrimSpace(preset))
+	if err != nil {
+		return errors.AddErrContext(err, scheduler.EntityReplay, fmt.Sprintf("invalid window preset [%s]", preset))
+	}
+
+	if _, err := project.GetPreset(windowCfg.Preset); err != nil {
+		return errors.AddErrContext(err, scheduler.EntityReplay, fmt.Sprintf("window preset [%s] is not found within project", windowCfg.Preset))
+	}
+
+	return nil
 }
 
 func getMissingRuns(expectedRuns, existingRuns []*scheduler.JobRunStatus) []*scheduler.JobRunStatus {

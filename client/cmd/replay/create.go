@@ -43,6 +43,7 @@ type createCommand struct {
 	dryRun      bool
 	description string
 	jobConfig   string
+	preset      string
 	category    string
 	userID      string
 	approvalID  string
@@ -90,6 +91,7 @@ func (r *createCommand) injectFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVarP(&r.parallel, "parallel", "", false, "Backfill job runs in parallel")
 	cmd.Flags().StringVarP(&r.description, "description", "d", "", "Description of why backfill is needed")
 	cmd.Flags().StringVarP(&r.jobConfig, "job-config", "", "", "additional job configurations")
+	cmd.Flags().StringVarP(&r.preset, "preset", "", "", "Window preset to override for replay")
 	cmd.Flags().BoolVarP(&r.dryRun, "dry-run", "", false, "inspect replayed runs without taking effect on scheduler")
 	cmd.Flags().StringVarP(&r.category, "category", "", "", "Category for replay: "+strings.Join(models.ReplayCategories, ", "))
 	cmd.Flags().StringVarP(&r.userID, "user-id", "", "", "User Email ID for the replay request")
@@ -273,6 +275,11 @@ func (r *createCommand) createReplayRequest(jobName, startTimeStr, endTimeStr, j
 		return nil, fmt.Errorf("user-id is required")
 	}
 
+	mergedJobConfig, err := mergePresetIntoJobConfig(jobConfig, r.preset)
+	if err != nil {
+		return nil, err
+	}
+
 	replayReq := &pb.ReplayRequest{
 		ProjectName:   r.projectName,
 		JobName:       jobName,
@@ -281,13 +288,37 @@ func (r *createCommand) createReplayRequest(jobName, startTimeStr, endTimeStr, j
 		EndTime:       endTime,
 		Parallel:      r.parallel,
 		Description:   r.description,
-		JobConfig:     jobConfig,
+		JobConfig:     mergedJobConfig,
 		Category:      r.category,
 		ApprovalId:    r.approvalID,
 		UserId:        r.userID,
 	}
 
 	return replayReq, nil
+}
+
+func mergePresetIntoJobConfig(jobConfig, preset string) (string, error) {
+	if preset == "" {
+		return jobConfig, nil
+	}
+
+	trimmedPreset := strings.TrimSpace(preset)
+	if trimmedPreset == "" || strings.ContainsAny(trimmedPreset, ",=") {
+		return "", fmt.Errorf("invalid preset %q", preset)
+	}
+
+	if strings.TrimSpace(jobConfig) == "" {
+		return fmt.Sprintf("%s=%s", models.ReplayWindowPresetConfigKey, trimmedPreset), nil
+	}
+
+	for _, entry := range strings.Split(jobConfig, ",") {
+		parts := strings.SplitN(entry, "=", 2) //nolint:mnd
+		if strings.TrimSpace(strings.ToUpper(parts[0])) == models.ReplayWindowPresetConfigKey {
+			return "", fmt.Errorf("cannot specify both --preset and %s in --job-config", models.ReplayWindowPresetConfigKey)
+		}
+	}
+
+	return fmt.Sprintf("%s,%s=%s", jobConfig, models.ReplayWindowPresetConfigKey, trimmedPreset), nil
 }
 
 func getTimeProto(timeStr string) (*timestamppb.Timestamp, error) {

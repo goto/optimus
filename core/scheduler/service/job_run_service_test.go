@@ -1280,14 +1280,18 @@ func TestJobRunService(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, &dummyExecutorInput, executorInput)
 		})
-		t.Run("should return error when replay job config contains invalid WINDOW_PRESET", func(t *testing.T) {
+		t.Run("should keep default window config when replay job config contains invalid WINDOW_PRESET", func(t *testing.T) {
 			tnnt, _ := tenant.NewTenant(projName.String(), namespaceName.String())
+			defaultWindowCfg, err := window.NewPresetConfig("yesterday")
+			assert.NoError(t, err)
+
 			job := scheduler.Job{
 				Name:   jobName,
 				Tenant: tnnt,
 				Task: &scheduler.Task{
 					Config: map[string]string{},
 				},
+				WindowConfig: defaultWindowCfg,
 			}
 			details := scheduler.JobWithDetails{Job: &job}
 
@@ -1313,12 +1317,30 @@ func TestJobRunService(t *testing.T) {
 			}, nil)
 			defer jobReplayRepo.AssertExpectations(t)
 
+			dummyExecutorInput := scheduler.ExecutorInput{
+				Configs: scheduler.ConfigMap{"someKey": "someValue"},
+			}
+			expectedJob := scheduler.Job{
+				Name:   jobName,
+				Tenant: tnnt,
+				Task: &scheduler.Task{
+					Config: map[string]string{},
+				},
+				WindowConfig: defaultWindowCfg,
+			}
+			expectedDetails := scheduler.JobWithDetails{Job: &expectedJob}
+
+			jobInputCompiler := new(mockJobInputCompiler)
+			jobInputCompiler.On("Compile", ctx, &expectedDetails, runConfig, executedAt, mock.Anything).
+				Return(&dummyExecutorInput, nil)
+			defer jobInputCompiler.AssertExpectations(t)
+
 			runService := service.NewJobRunService(logger,
-				jobRepo, jobRunRepo, jobReplayRepo, nil, nil, nil, nil, nil, nil, nil, feats, nil, nil)
+				jobRepo, jobRunRepo, jobReplayRepo, nil, nil, nil, nil, jobInputCompiler, nil, nil, feats, nil, nil)
 			executorInput, err := runService.JobRunInput(ctx, projName, jobName, runConfig)
 
-			assert.ErrorContains(t, err, "invalid window config preset")
-			assert.Nil(t, executorInput)
+			assert.NoError(t, err)
+			assert.Equal(t, &dummyExecutorInput, executorInput)
 		})
 	})
 

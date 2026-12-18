@@ -231,27 +231,29 @@ func (s *JobRunService) JobRunInput(ctx context.Context, projectName tenant.Proj
 		s.l.Error("error getting replay job config from db: %s", err)
 		return nil, err
 	}
-	if err := applyReplayJobConfig(details, replayJobConfig); err != nil {
-		s.l.Error("error applying replay job config: %s", err)
-		return nil, err
-	}
+	s.applyReplayJobConfig(details, replayJobConfig)
 
 	return s.compiler.Compile(ctx, details, config, executedAt, nil)
 }
 
-func applyReplayJobConfig(details *scheduler.JobWithDetails, replayJobConfig map[string]string) error {
+func (s *JobRunService) applyReplayJobConfig(details *scheduler.JobWithDetails, replayJobConfig map[string]string) {
 	for k, v := range replayJobConfig {
 		if k == models.ReplayWindowPresetConfigKey {
-			windowCfg, err := window.NewPresetConfig(strings.TrimSpace(v))
-			if err != nil {
-				return err
-			}
-			details.Job.WindowConfig = windowCfg
+			s.tryOverrideWindowPreset(details, v)
 			continue
 		}
 		details.Job.Task.Config[k] = v
 	}
-	return nil
+}
+
+func (s *JobRunService) tryOverrideWindowPreset(details *scheduler.JobWithDetails, presetName string) {
+	windowCfg, err := window.NewPresetConfig(strings.TrimSpace(presetName))
+	if err != nil {
+		s.l.Warn("unable to initialize replay window preset [%s], keeping default window config: %s", presetName, err)
+		return
+	}
+
+	details.Job.WindowConfig = windowCfg
 }
 
 func (s *JobRunService) GetJobRunsByFilter(ctx context.Context, projectName tenant.ProjectName, jobName scheduler.JobName, filters ...filter.FilterOpt) ([]*scheduler.JobRun, error) {

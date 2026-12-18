@@ -22,6 +22,7 @@ import (
 	"github.com/goto/optimus/internal/lib/cron"
 	"github.com/goto/optimus/internal/lib/interval"
 	"github.com/goto/optimus/internal/lib/window"
+	"github.com/goto/optimus/internal/models"
 	"github.com/goto/optimus/internal/utils/filter"
 )
 
@@ -1213,6 +1214,111 @@ func TestJobRunService(t *testing.T) {
 
 			assert.Nil(t, err)
 			assert.Equal(t, &dummyExecutorInput, executorInput)
+		})
+		t.Run("should override job window config when replay job config contains WINDOW_PRESET", func(t *testing.T) {
+			tnnt, _ := tenant.NewTenant(projName.String(), namespaceName.String())
+			initialWindowCfg, err := window.NewPresetConfig("yesterday")
+			assert.NoError(t, err)
+			overrideWindowCfg, err := window.NewPresetConfig("last_7_days")
+			assert.NoError(t, err)
+
+			job := scheduler.Job{
+				Name:   jobName,
+				Tenant: tnnt,
+				Task: &scheduler.Task{
+					Config: map[string]string{},
+				},
+				WindowConfig: initialWindowCfg,
+			}
+			details := scheduler.JobWithDetails{Job: &job}
+
+			someScheduleTime := todayDate.Add(time.Hour * 24 * -1)
+			executedAt := todayDate.Add(time.Hour * 23 * -1)
+			runConfig := scheduler.RunConfig{
+				Executor:    scheduler.Executor{},
+				ScheduledAt: someScheduleTime,
+			}
+
+			jobRepo := new(JobRepository)
+			jobRepo.On("GetJobDetails", ctx, projName, jobName).Return(&details, nil)
+			defer jobRepo.AssertExpectations(t)
+
+			jobRunRepo := new(mockJobRunRepository)
+			jobRunRepo.On("GetByScheduledAt", ctx, tnnt, jobName, someScheduleTime).
+				Return(&scheduler.JobRun{JobName: jobName, Tenant: tnnt, StartTime: executedAt}, nil)
+			defer jobRunRepo.AssertExpectations(t)
+
+			jobReplayRepo := new(ReplayRepository)
+			jobReplayRepo.On("GetReplayJobConfig", ctx, tnnt, jobName, someScheduleTime).Return(map[string]string{
+				"EXECUTION_PROJECT":                "example",
+				models.ReplayWindowPresetConfigKey: "@LAST_7_DAYS",
+			}, nil)
+			defer jobReplayRepo.AssertExpectations(t)
+
+			dummyExecutorInput := scheduler.ExecutorInput{
+				Configs: scheduler.ConfigMap{"someKey": "someValue"},
+			}
+			expectedJob := scheduler.Job{
+				Name:   jobName,
+				Tenant: tnnt,
+				Task: &scheduler.Task{
+					Config: map[string]string{"EXECUTION_PROJECT": "example"},
+				},
+				WindowConfig: overrideWindowCfg,
+			}
+			expectedDetails := scheduler.JobWithDetails{Job: &expectedJob}
+
+			jobInputCompiler := new(mockJobInputCompiler)
+			jobInputCompiler.On("Compile", ctx, &expectedDetails, runConfig, executedAt, mock.Anything).
+				Return(&dummyExecutorInput, nil)
+			defer jobInputCompiler.AssertExpectations(t)
+
+			runService := service.NewJobRunService(logger,
+				jobRepo, jobRunRepo, jobReplayRepo, nil, nil, nil, nil, jobInputCompiler, nil, nil, feats, nil, nil)
+			executorInput, err := runService.JobRunInput(ctx, projName, jobName, runConfig)
+
+			assert.NoError(t, err)
+			assert.Equal(t, &dummyExecutorInput, executorInput)
+		})
+		t.Run("should return error when replay job config contains invalid WINDOW_PRESET", func(t *testing.T) {
+			tnnt, _ := tenant.NewTenant(projName.String(), namespaceName.String())
+			job := scheduler.Job{
+				Name:   jobName,
+				Tenant: tnnt,
+				Task: &scheduler.Task{
+					Config: map[string]string{},
+				},
+			}
+			details := scheduler.JobWithDetails{Job: &job}
+
+			someScheduleTime := todayDate.Add(time.Hour * 24 * -1)
+			executedAt := todayDate.Add(time.Hour * 23 * -1)
+			runConfig := scheduler.RunConfig{
+				Executor:    scheduler.Executor{},
+				ScheduledAt: someScheduleTime,
+			}
+
+			jobRepo := new(JobRepository)
+			jobRepo.On("GetJobDetails", ctx, projName, jobName).Return(&details, nil)
+			defer jobRepo.AssertExpectations(t)
+
+			jobRunRepo := new(mockJobRunRepository)
+			jobRunRepo.On("GetByScheduledAt", ctx, tnnt, jobName, someScheduleTime).
+				Return(&scheduler.JobRun{JobName: jobName, Tenant: tnnt, StartTime: executedAt}, nil)
+			defer jobRunRepo.AssertExpectations(t)
+
+			jobReplayRepo := new(ReplayRepository)
+			jobReplayRepo.On("GetReplayJobConfig", ctx, tnnt, jobName, someScheduleTime).Return(map[string]string{
+				models.ReplayWindowPresetConfigKey: "   ",
+			}, nil)
+			defer jobReplayRepo.AssertExpectations(t)
+
+			runService := service.NewJobRunService(logger,
+				jobRepo, jobRunRepo, jobReplayRepo, nil, nil, nil, nil, nil, nil, nil, feats, nil, nil)
+			executorInput, err := runService.JobRunInput(ctx, projName, jobName, runConfig)
+
+			assert.ErrorContains(t, err, "invalid window config preset")
+			assert.Nil(t, executorInput)
 		})
 	})
 

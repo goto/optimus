@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -230,11 +231,27 @@ func (s *JobRunService) JobRunInput(ctx context.Context, projectName tenant.Proj
 		s.l.Error("error getting replay job config from db: %s", err)
 		return nil, err
 	}
-	for k, v := range replayJobConfig {
-		details.Job.Task.Config[k] = v
+	if err := applyReplayJobConfig(details, replayJobConfig); err != nil {
+		s.l.Error("error applying replay job config: %s", err)
+		return nil, err
 	}
 
 	return s.compiler.Compile(ctx, details, config, executedAt, nil)
+}
+
+func applyReplayJobConfig(details *scheduler.JobWithDetails, replayJobConfig map[string]string) error {
+	for k, v := range replayJobConfig {
+		if k == models.ReplayWindowPresetConfigKey {
+			windowCfg, err := window.NewPresetConfig(strings.TrimSpace(v))
+			if err != nil {
+				return err
+			}
+			details.Job.WindowConfig = windowCfg
+			continue
+		}
+		details.Job.Task.Config[k] = v
+	}
+	return nil
 }
 
 func (s *JobRunService) GetJobRunsByFilter(ctx context.Context, projectName tenant.ProjectName, jobName scheduler.JobName, filters ...filter.FilterOpt) ([]*scheduler.JobRun, error) {

@@ -3,8 +3,9 @@ package replay_test
 import (
 	"testing"
 
-	"github.com/goto/optimus/client/cmd/replay"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/goto/optimus/client/cmd/replay"
 )
 
 func TestMergePresetIntoJobConfig(t *testing.T) {

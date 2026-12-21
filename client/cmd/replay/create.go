@@ -275,7 +275,7 @@ func (r *createCommand) createReplayRequest(jobName, startTimeStr, endTimeStr, j
 		return nil, fmt.Errorf("user-id is required")
 	}
 
-	mergedJobConfig, err := mergePresetIntoJobConfig(jobConfig, r.preset)
+	mergedJobConfig, err := MergePresetIntoJobConfig(jobConfig, r.preset)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +297,7 @@ func (r *createCommand) createReplayRequest(jobName, startTimeStr, endTimeStr, j
 	return replayReq, nil
 }
 
-func mergePresetIntoJobConfig(jobConfig, preset string) (string, error) {
+func MergePresetIntoJobConfig(jobConfig, preset string) (string, error) {
 	if preset == "" {
 		return jobConfig, nil
 	}

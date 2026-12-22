@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -230,11 +231,29 @@ func (s *JobRunService) JobRunInput(ctx context.Context, projectName tenant.Proj
 		s.l.Error("error getting replay job config from db: %s", err)
 		return nil, err
 	}
-	for k, v := range replayJobConfig {
-		details.Job.Task.Config[k] = v
-	}
+	s.applyReplayJobConfig(details, replayJobConfig)
 
 	return s.compiler.Compile(ctx, details, config, executedAt, nil)
+}
+
+func (s *JobRunService) applyReplayJobConfig(details *scheduler.JobWithDetails, replayJobConfig map[string]string) {
+	for k, v := range replayJobConfig {
+		if k == models.ReplayWindowPresetConfigKey {
+			s.tryOverrideWindowPreset(details, v)
+			continue
+		}
+		details.Job.Task.Config[k] = v
+	}
+}
+
+func (s *JobRunService) tryOverrideWindowPreset(details *scheduler.JobWithDetails, presetName string) {
+	windowCfg, err := window.NewPresetConfig(strings.TrimSpace(presetName))
+	if err != nil {
+		s.l.Warn("unable to initialize replay window preset [%s], keeping default window config: %s", presetName, err)
+		return
+	}
+
+	details.Job.WindowConfig = windowCfg
 }
 
 func (s *JobRunService) GetJobRunsByFilter(ctx context.Context, projectName tenant.ProjectName, jobName scheduler.JobName, filters ...filter.FilterOpt) ([]*scheduler.JobRun, error) {

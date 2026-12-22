@@ -16,6 +16,7 @@ import (
 	"github.com/goto/optimus/core/tenant"
 	errs "github.com/goto/optimus/internal/errors"
 	"github.com/goto/optimus/internal/lib/cron"
+	"github.com/goto/optimus/internal/models"
 	"github.com/goto/optimus/internal/utils/filter"
 )
 
@@ -307,6 +308,94 @@ func TestReplayService(t *testing.T) {
 			replayService := service.NewReplayService(replayRepository, jobRepository, tenantGetter, replayValidator, nil, nil, logger, taskNameToExecutionProjectMap, nil)
 			result, err := replayService.CreateReplay(ctx, tnnt, jobName, replayConfig)
 			assert.ErrorIs(t, err, internalErr)
+			assert.Equal(t, uuid.Nil, result)
+		})
+
+		t.Run("should allow valid WINDOW_PRESET in job config", func(t *testing.T) {
+			replayRepository := new(ReplayRepository)
+			defer replayRepository.AssertExpectations(t)
+
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			replayValidator := new(ReplayValidator)
+			defer replayValidator.AssertExpectations(t)
+
+			replayWorker := new(ReplayExecutor)
+			defer replayWorker.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			preset, err := tenant.NewPreset("yesterday", "preset for test", "1d", "0d", "UTC", "d")
+			assert.NoError(t, err)
+			projWithPresets, err := tenant.NewProject(projName.String(), projectCfg, projectVars)
+			assert.NoError(t, err)
+			projWithPresets.SetPresets(map[string]tenant.Preset{"yesterday": preset})
+			tenantWithPresets, err := tenant.NewTenantDetails(projWithPresets, namespaceEntity, tenant.PlainTextSecrets{})
+			assert.NoError(t, err)
+
+			configWithPreset := scheduler.NewReplayConfig(startTime, endTime, parallel, map[string]string{
+				models.ReplayWindowPresetConfigKey: "@YESTERDAY",
+			}, description, "", "approval_id", "user_id")
+			replayReq := scheduler.NewReplayRequest(jobName, tnnt, configWithPreset, scheduler.ReplayStateCreated)
+
+			jobRepository.On("GetJobDetails", ctx, projName, jobName).Return(jobWithDetails, nil)
+			tenantGetter.On("GetDetails", ctx, tnnt).Return(tenantWithPresets, nil)
+			jobRepository.On("GetJob", ctx, projName, jobName).Return(&job, nil)
+			replayValidator.On("Validate", ctx, replayReq, jobCron).Return(nil)
+			replayRepository.On("RegisterReplay", ctx, replayReq, mock.Anything).Return(replayID, nil)
+			replayWorker.On("Execute", replayID, tnnt, jobName).Return().Maybe()
+
+			alertManager := new(mockAlertManager)
+			alertManager.On("SendReplayEvent", mock.Anything).Return()
+			defer alertManager.AssertExpectations(t)
+
+			replayService := service.NewReplayService(replayRepository, jobRepository, tenantGetter, replayValidator, replayWorker, nil, logger, taskNameToExecutionProjectMap, alertManager)
+			result, err := replayService.CreateReplay(ctx, tnnt, jobName, configWithPreset)
+			assert.NoError(t, err)
+			assert.Equal(t, replayID, result)
+		})
+
+		t.Run("should return error if WINDOW_PRESET is not found in project", func(t *testing.T) {
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			configWithUnknownPreset := scheduler.NewReplayConfig(startTime, endTime, parallel, map[string]string{
+				models.ReplayWindowPresetConfigKey: "unknown_preset",
+			}, description, "", "approval_id", "user_id")
+
+			jobRepository.On("GetJobDetails", ctx, projName, jobName).Return(jobWithDetails, nil)
+			tenantGetter.On("GetDetails", ctx, tnnt).Return(tenantWithDetails, nil)
+			jobRepository.On("GetJob", ctx, projName, jobName).Return(&job, nil)
+
+			replayService := service.NewReplayService(nil, jobRepository, tenantGetter, nil, nil, nil, logger, taskNameToExecutionProjectMap, nil)
+			result, err := replayService.CreateReplay(ctx, tnnt, jobName, configWithUnknownPreset)
+			assert.ErrorContains(t, err, "window preset [unknown_preset] is not found within project")
+			assert.Equal(t, uuid.Nil, result)
+		})
+
+		t.Run("should return error if WINDOW_PRESET is empty", func(t *testing.T) {
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			configWithEmptyPreset := scheduler.NewReplayConfig(startTime, endTime, parallel, map[string]string{
+				models.ReplayWindowPresetConfigKey: "   ",
+			}, description, "", "approval_id", "user_id")
+
+			jobRepository.On("GetJobDetails", ctx, projName, jobName).Return(jobWithDetails, nil)
+			tenantGetter.On("GetDetails", ctx, tnnt).Return(tenantWithDetails, nil)
+			jobRepository.On("GetJob", ctx, projName, jobName).Return(&job, nil)
+
+			replayService := service.NewReplayService(nil, jobRepository, tenantGetter, nil, nil, nil, logger, taskNameToExecutionProjectMap, nil)
+			result, err := replayService.CreateReplay(ctx, tnnt, jobName, configWithEmptyPreset)
+			assert.ErrorContains(t, err, "invalid window preset")
 			assert.Equal(t, uuid.Nil, result)
 		})
 
@@ -686,6 +775,26 @@ func TestReplayService(t *testing.T) {
 			assert.Len(t, result, 2)
 			assert.Equal(t, scheduler.StateSuccess, result[0].State)
 			assert.Equal(t, scheduler.StateMissing, result[1].State)
+		})
+
+		t.Run("returns error when WINDOW_PRESET is not found in project during dry run", func(t *testing.T) {
+			jobRepository := new(JobRepository)
+			defer jobRepository.AssertExpectations(t)
+
+			tenantGetter := new(TenantGetter)
+			defer tenantGetter.AssertExpectations(t)
+
+			configWithUnknownPreset := scheduler.NewReplayConfig(startTime, endTime, parallel, map[string]string{
+				models.ReplayWindowPresetConfigKey: "missing_preset",
+			}, description, "", "approval_id", "user_id")
+
+			jobRepository.On("GetJobDetails", mock.Anything, projName, jobName).Return(jobWithDetails, nil)
+			tenantGetter.On("GetDetails", ctx, tnnt).Return(tenantWithDetails, nil)
+
+			replayService := service.NewReplayService(nil, jobRepository, tenantGetter, nil, nil, nil, logger, nil, nil)
+			result, err := replayService.GetRunsStatus(ctx, tnnt, jobName, configWithUnknownPreset)
+			assert.ErrorContains(t, err, "window preset [missing_preset] is not found within project")
+			assert.Nil(t, result)
 		})
 	})
 }
